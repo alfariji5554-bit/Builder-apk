@@ -1,0 +1,495 @@
+name: Build APK (Fast Multi)
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_url:
+        description: "URL download ZIP project"
+        required: true
+      tag:
+        description: "Tag build"
+        required: true
+      build_type:
+        description: "debug / release"
+        required: true
+        default: "release"
+      telegram_chat_id:
+        description: "Telegram chat id penerima APK"
+        required: false
+        default: ""
+      only_analyze:
+        description: "Diabaikan di fast pipeline"
+        required: false
+        default: "false"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Download ZIP project
+        run: |
+          set -e
+          cd "${GITHUB_WORKSPACE}"
+          curl -L --retry 3 --retry-delay 2 \
+            -H "Authorization: Bearer ${{ secrets.GH_TOKEN }}" \
+            -H "Accept: application/octet-stream" \
+            "${{ github.event.inputs.zip_url }}" \
+            -o project.zip
+          ls -lh project.zip
+
+      - name: Extract ZIP
+        run: |
+          set -e
+          cd "${GITHUB_WORKSPACE}"
+          if ! unzip -t project.zip >/dev/null 2>&1; then
+            echo "ZIP tidak valid"
+            exit 1
+          fi
+          rm -rf project_raw
+          unzip -q project.zip -d project_raw
+          SUB=$(find project_raw -maxdepth 1 -mindepth 1 -type d | wc -l)
+          FILES=$(find project_raw -maxdepth 1 -mindepth 1 -type f | wc -l)
+          if [ "$SUB" -eq 1 ] && [ "$FILES" -eq 0 ]; then
+            PROJECT_DIR=$(find project_raw -maxdepth 1 -mindepth 1 -type d | head -n 1)
+          else
+            PROJECT_DIR="project_raw"
+          fi
+          echo "PROJECT_DIR=${PROJECT_DIR}" >> "$GITHUB_ENV"
+          echo "Extracted to: ${PROJECT_DIR}"
+          ls -la project_raw | head -20
+          # Pastikan semua file/folder readable (hindari Permission denied di asset Flutter)
+          chmod -R u+rwX,go+rX project_raw 2>/dev/null || true
+          find project_raw -type d -exec chmod 755 {} + 2>/dev/null || true
+          find project_raw -type f -exec chmod 644 {} + 2>/dev/null || true
+          # file executable yang perlu tetap executable
+          find project_raw -name gradlew -exec chmod 755 {} + 2>/dev/null || true
+          find project_raw -name '*.sh' -exec chmod 755 {} + 2>/dev/null || true
+
+      - name: Detect project type
+        run: |
+          set -e
+          cd "${GITHUB_WORKSPACE}"
+          echo "Workspace: ${GITHUB_WORKSPACE}"
+          ls -la
+
+          # Ambil PROJECT_DIR dari step Extract (relatif ke workspace)
+          ROOT="${{ env.PROJECT_DIR }}"
+          # Buang prefix absolut kalau ada
+          ROOT="${ROOT#${GITHUB_WORKSPACE}/}"
+          ROOT="${ROOT#/}"
+
+          if [ -n "$ROOT" ] && [ -d "${GITHUB_WORKSPACE}/${ROOT}" ]; then
+            cd "${GITHUB_WORKSPACE}/${ROOT}"
+          elif [ -n "$ROOT" ] && [ -d "$ROOT" ]; then
+            cd "$ROOT"
+          elif [ -d project_raw ]; then
+            # Fallback: cari lagi di project_raw
+            SUB=$(find project_raw -maxdepth 1 -mindepth 1 -type d 2>/dev/null | head -n 1)
+            if [ -n "$SUB" ] && [ -d "$SUB" ]; then
+              cd "$SUB"
+            else
+              cd project_raw
+            fi
+          else
+            echo "Project root tidak ditemukan"
+            find . -maxdepth 3 -type d | head -40
+            exit 1
+          fi
+
+          # Naikkan ke root project yang benar (pubspec/gradle)
+          climb=0
+          while [ $climb -lt 5 ]; do
+            if [ -f pubspec.yaml ] || [ -f settings.gradle ] || [ -f settings.gradle.kts ] || [ -f gradlew ] || [ -f build.gradle ] || [ -f build.gradle.kts ]; then
+              break
+            fi
+            FOUND=$(find . -maxdepth 4 \( -name pubspec.yaml -o -name settings.gradle -o -name settings.gradle.kts -o -name gradlew \) 2>/dev/null | head -n 1 || true)
+            if [ -z "$FOUND" ]; then
+              break
+            fi
+            DIR=$(dirname "$FOUND")
+            BN=$(basename "$DIR")
+            if [ "$BN" = "android" ]; then
+              # parent mungkin Flutter/RN
+              PARENT=$(dirname "$DIR")
+              if [ -f "$PARENT/pubspec.yaml" ] || [ -f "$PARENT/package.json" ]; then
+                DIR="$PARENT"
+              fi
+            fi
+            cd "$DIR"
+            climb=$((climb+1))
+          done
+
+          ROOT=$(pwd)
+          echo "PROJECT_DIR=$ROOT" >> "$GITHUB_ENV"
+          echo "Resolved root: $ROOT"
+          ls -la | head -25
+
+          HAS_FLUTTER=0; HAS_CPP=0; HAS_KOTLIN=0; HAS_JAVA=0; HAS_GRADLE=0; HAS_RN=0; HAS_CMAKE=0; HAS_MANIFEST=0
+
+          if [ -f pubspec.yaml ]; then
+            if grep -qiE 'flutter:|sdk:[[:space:]]*flutter' pubspec.yaml 2>/dev/null; then
+              HAS_FLUTTER=1
+            elif [ -d lib ]; then
+              HAS_FLUTTER=1
+            else
+              HAS_FLUTTER=1
+            fi
+          fi
+
+          if find . -maxdepth 8 -name CMakeLists.txt 2>/dev/null | grep -q .; then HAS_CMAKE=1; HAS_CPP=1; fi
+          if find . -maxdepth 8 \( -name '*.cpp' -o -name '*.cc' -o -name '*.cxx' -o -name '*.c' \) 2>/dev/null | grep -q .; then HAS_CPP=1; fi
+          if find . -maxdepth 10 -name '*.kt' 2>/dev/null | grep -q .; then HAS_KOTLIN=1; fi
+          if find . -maxdepth 10 -name '*.java' 2>/dev/null | grep -q .; then HAS_JAVA=1; fi
+          if find . -maxdepth 6 -name AndroidManifest.xml 2>/dev/null | grep -q .; then HAS_MANIFEST=1; fi
+          if [ -f gradlew ] || [ -f android/gradlew ] || [ -f settings.gradle ] || [ -f android/settings.gradle ] || [ -f settings.gradle.kts ] || [ -f android/settings.gradle.kts ] || [ -f build.gradle ] || [ -f android/build.gradle ] || [ -f build.gradle.kts ] || [ -f android/build.gradle.kts ]; then
+            HAS_GRADLE=1
+          fi
+          if [ -f package.json ] && grep -qi react-native package.json 2>/dev/null; then HAS_RN=1; fi
+
+          TYPE=unknown
+          if [ "$HAS_FLUTTER" -eq 1 ]; then TYPE=flutter
+          elif [ "$HAS_RN" -eq 1 ]; then TYPE=react-native
+          elif [ "$HAS_GRADLE" -eq 1 ]; then TYPE=android-gradle
+          elif [ "$HAS_CPP" -eq 1 ] && [ "$HAS_MANIFEST" -eq 1 ]; then TYPE=android-ndk
+          elif [ "$HAS_MANIFEST" -eq 1 ]; then TYPE=android-gradle
+          fi
+
+          NEED_NDK=0
+          [ "$HAS_CPP" -eq 1 ] && NEED_NDK=1
+          [ "$HAS_CMAKE" -eq 1 ] && NEED_NDK=1
+          [ "$TYPE" = "android-ndk" ] && NEED_NDK=1
+
+          MIX=""
+          [ "$HAS_FLUTTER" -eq 1 ] && MIX="$MIX Flutter"
+          [ "$HAS_KOTLIN" -eq 1 ] && MIX="$MIX Kotlin"
+          [ "$HAS_JAVA" -eq 1 ] && MIX="$MIX Java"
+          [ "$HAS_CPP" -eq 1 ] && MIX="$MIX C/C++"
+          [ "$HAS_RN" -eq 1 ] && MIX="$MIX ReactNative"
+          MIX=$(echo $MIX)
+
+          {
+            echo "PROJECT_TYPE=$TYPE"
+            echo "NEED_NDK=$NEED_NDK"
+            echo "HAS_CPP=$HAS_CPP"
+            echo "HAS_CMAKE=$HAS_CMAKE"
+            echo "HAS_KOTLIN=$HAS_KOTLIN"
+            echo "HAS_JAVA=$HAS_JAVA"
+            echo "HAS_FLUTTER=$HAS_FLUTTER"
+            echo "HAS_GRADLE=$HAS_GRADLE"
+          } >> "$GITHUB_ENV"
+
+          echo "================================"
+          echo "Primary driver : $TYPE"
+          echo "Languages      : ${MIX:-unknown}"
+          echo "NEED_NDK       : $NEED_NDK"
+          echo "================================"
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        continue-on-error: true
+
+      - name: Setup NDK (C/C++ hybrid)
+        if: ${{ env.NEED_NDK == '1' }}
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r27c
+          add-to-path: true
+        continue-on-error: true
+
+      - name: Export NDK path
+        if: ${{ env.NEED_NDK == '1' }}
+        run: |
+          if [ -n "${{ steps.setup-ndk.outputs.ndk-path }}" ]; then
+            echo "ANDROID_NDK_HOME=${{ steps.setup-ndk.outputs.ndk-path }}" >> "$GITHUB_ENV"
+            echo "ANDROID_NDK_ROOT=${{ steps.setup-ndk.outputs.ndk-path }}" >> "$GITHUB_ENV"
+            echo "NDK: ${{ steps.setup-ndk.outputs.ndk-path }}"
+          fi
+
+
+      - name: Sync NDK version with project
+        if: ${{ env.NEED_NDK == '1' }}
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -e
+          NDK_PATH="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+          VER=""
+          if [ -n "$NDK_PATH" ] && [ -f "$NDK_PATH/source.properties" ]; then
+            VER=$(grep -E '^Pkg\.Revision' "$NDK_PATH/source.properties" | head -1 | sed 's/.*= *//' | tr -d '\015' | xargs)
+          fi
+          echo "NDK_PATH=$NDK_PATH"
+          echo "NDK_VER=$VER"
+          if [ -z "$VER" ] || [ -z "$NDK_PATH" ]; then
+            echo "NDK tidak terdeteksi — hapus ndkVersion + ndk.dir"
+            find . -maxdepth 6 \( -name 'build.gradle' -o -name 'build.gradle.kts' \) -print0 2>/dev/null | while IFS= read -r -d '' f; do
+              sed -i -E '/ndkVersion/d' "$f" || true
+            done
+            find . -maxdepth 4 -name 'local.properties' -print0 2>/dev/null | while IFS= read -r -d '' f; do
+              sed -i -E '/^ndk\.dir=/d' "$f" || true
+            done
+            exit 0
+          fi
+          find . -maxdepth 6 \( -name 'build.gradle' -o -name 'build.gradle.kts' \) -print0 2>/dev/null | while IFS= read -r -d '' f; do
+            sed -i -E '/ndkVersion/d' "$f" || true
+          done
+          echo "$VER" > /tmp/ndkver.txt
+          echo 'CmltcG9ydCBwYXRobGliLCByZQp2ZXIgPSBwYXRobGliLlBhdGgoIi90bXAvbmRrdmVyLnR4dCIpLnJlYWRfdGV4dCgpLnN0cmlwKCkKaWYgbm90IHZlcjoKICAgIHJhaXNlIFN5c3RlbUV4aXQoMCkKY2FuZHMgPSBbCiAgICAiYXBwL2J1aWxkLmdyYWRsZSIsICJhcHAvYnVpbGQuZ3JhZGxlLmt0cyIsCiAgICAiYW5kcm9pZC9hcHAvYnVpbGQuZ3JhZGxlIiwgImFuZHJvaWQvYXBwL2J1aWxkLmdyYWRsZS5rdHMiLAogICAgImJ1aWxkLmdyYWRsZSIsICJidWlsZC5ncmFkbGUua3RzIiwKXQpleHRyYSA9IGxpc3QocGF0aGxpYi5QYXRoKCIuIikucmdsb2IoImJ1aWxkLmdyYWRsZSIpKSArIGxpc3QocGF0aGxpYi5QYXRoKCIuIikucmdsb2IoImJ1aWxkLmdyYWRsZS5rdHMiKSkKc2VlbiA9IHNldCgpCmZvciBwIGluIGNhbmRzICsgW3N0cih4KSBmb3IgeCBpbiBleHRyYV06CiAgICBpZiBwIGluIHNlZW46CiAgICAgICAgY29udGludWUKICAgIHNlZW4uYWRkKHApCiAgICBwYXRoID0gcGF0aGxpYi5QYXRoKHApCiAgICBpZiBub3QgcGF0aC5pc19maWxlKCkgb3IgcGF0aC5zdGF0KCkuc3Rfc2l6ZSA+IDJfMDAwXzAwMDoKICAgICAgICBjb250aW51ZQogICAgdGV4dCA9IHBhdGgucmVhZF90ZXh0KGVuY29kaW5nPSJ1dGYtOCIsIGVycm9ycz0iaWdub3JlIikKICAgIGlmICJhbmRyb2lkIiBub3QgaW4gdGV4dDoKICAgICAgICBjb250aW51ZQogICAgdGV4dDIgPSByZS5zdWIociIoP20pXlxzKm5ka1ZlcnNpb25ccyooPzo9KT9ccypbXCInXT9bXlwiJ1xuXSpbXCInXT9ccyokIiwgIiIsIHRleHQpCiAgICBpc19rdHMgPSBzdHIocGF0aCkuZW5kc3dpdGgoIi5rdHMiKQogICAgaWYgaXNfa3RzOgogICAgICAgIGxpbmUgPSBmJyAgICBuZGtWZXJzaW9uID0gInt2ZXJ9IicKICAgIGVsc2U6CiAgICAgICAgbGluZSA9IGYnICAgIG5ka1ZlcnNpb24gInt2ZXJ9IicKICAgIGRlZiByZXBsKG0pOgogICAgICAgIHJldHVybiBtLmdyb3VwKDApICsgIlxuIiArIGxpbmUKICAgIHRleHQzLCBuID0gcmUuc3VibihyImFuZHJvaWRccypceyIsIHJlcGwsIHRleHQyLCBjb3VudD0xKQogICAgaWYgbjoKICAgICAgICBwYXRoLndyaXRlX3RleHQodGV4dDMsIGVuY29kaW5nPSJ1dGYtOCIpCiAgICAgICAgcHJpbnQoIkluamVjdGVkIiwgbGluZS5zdHJpcCgpLCAiaW50byIsIHBhdGgpCg==' | base64 -d > /tmp/ndk_inject.py
+          python3 /tmp/ndk_inject.py
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          for d in . android; do
+            [ -d "$d" ] || continue
+            LP="$d/local.properties"
+            touch "$LP"
+            sed -i -E '/^ndk\.dir=/d' "$LP" || true
+            sed -i -E '/^sdk\.dir=/d' "$LP" || true
+            echo "ndk.dir=$NDK_PATH" >> "$LP"
+            [ -n "$SDK" ] && echo "sdk.dir=$SDK" >> "$LP"
+            echo "--- $LP ---"
+            cat "$LP"
+          done
+          for gp in gradle.properties android/gradle.properties; do
+            touch "$gp" 2>/dev/null || continue
+            grep -q 'kotlin.incremental' "$gp" 2>/dev/null || echo 'kotlin.incremental=false' >> "$gp"
+            grep -q 'org.gradle.configuration-cache' "$gp" 2>/dev/null || echo 'org.gradle.configuration-cache=false' >> "$gp"
+            grep -q 'kotlin.compiler.execution.strategy' "$gp" 2>/dev/null || echo 'kotlin.compiler.execution.strategy=in-process' >> "$gp"
+            grep -q 'kotlin.build.report.enable' "$gp" 2>/dev/null || echo 'kotlin.build.report.enable=false' >> "$gp"
+          done
+          echo "=== ndkVersion after patch ==="
+          grep -RIn 'ndkVersion' --include='*.gradle' --include='*.kts' . 2>/dev/null | head -20 || true
+
+      - name: Setup Flutter
+        if: ${{ env.PROJECT_TYPE == 'flutter' }}
+        uses: subosito/flutter-action@main
+        with:
+          flutter-version: "3.41.9"
+          channel: "stable"
+          cache: true
+
+      - name: Get dependencies
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -e
+          TYPE="${{ env.PROJECT_TYPE }}"
+          if [ "$TYPE" = "flutter" ]; then
+            flutter pub get
+          elif [ "$TYPE" = "react-native" ] && [ -f package.json ]; then
+            npm install --legacy-peer-deps || yarn install || true
+          fi
+
+      - name: Fix project file permissions
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set +e
+          echo "Fixing permissions under $(pwd)"
+          chmod -R u+rwX,go+rX . 2>/dev/null || true
+          find . -type d -exec chmod 755 {} + 2>/dev/null || true
+          find . -type f -exec chmod 644 {} + 2>/dev/null || true
+          find . -name gradlew -exec chmod 755 {} + 2>/dev/null || true
+          find . -name '*.sh' -exec chmod 755 {} + 2>/dev/null || true
+          # assets harus readable
+          if [ -d assets ]; then
+            find assets -type f -exec chmod 644 {} + 2>/dev/null || true
+            find assets -type d -exec chmod 755 {} + 2>/dev/null || true
+            ls -la assets 2>/dev/null | head -20 || true
+            find assets -type f | head -30 || true
+          fi
+          # pastikan build dir writable jika sudah ada
+          chmod -R u+rwX build 2>/dev/null || true
+          chmod -R u+rwX android/app/build 2>/dev/null || true
+          echo "Permissions fixed"
+
+      - name: Build APK (Fast)
+        working-directory: ${{ env.PROJECT_DIR }}
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
+          ANDROID_NDK_ROOT: ${{ env.ANDROID_NDK_ROOT }}
+        run: |
+          set -e
+          TYPE="${{ env.PROJECT_TYPE }}"
+          BUILD_TYPE="${{ github.event.inputs.build_type }}"
+          if [ "$BUILD_TYPE" != "debug" ]; then BUILD_TYPE="release"; fi
+          echo "FAST primary=$TYPE mode=$BUILD_TYPE NDK=${{ env.NEED_NDK }} CPP=${{ env.HAS_CPP }} KT=${{ env.HAS_KOTLIN }}"
+
+          build_gradle() {
+            local DIR="$1"
+            local ORIG="$PWD"
+            cd "$DIR"
+            if [ ! -f ./gradlew ]; then
+              G=$(find . -maxdepth 4 -name gradlew 2>/dev/null | head -n 1)
+              if [ -n "$G" ]; then
+                cd "$(dirname "$G")"
+              else
+                echo "gradlew tidak ada"
+                cd "$ORIG"
+                return 1
+              fi
+            fi
+            chmod +x ./gradlew
+            if [ -n "${ANDROID_SDK_ROOT:-$ANDROID_HOME}" ]; then
+              SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+              {
+                echo "sdk.dir=$SDK"
+                [ -n "${ANDROID_NDK_HOME:-}" ] && echo "ndk.dir=$ANDROID_NDK_HOME"
+                [ -n "${ANDROID_NDK_ROOT:-}" ] && echo "ndk.dir=$ANDROID_NDK_ROOT"
+              } > local.properties
+            fi
+            if [ "$BUILD_TYPE" = "debug" ]; then
+              ./gradlew assembleDebug --stacktrace --no-daemon --no-configuration-cache -Dkotlin.compiler.execution.strategy=in-process
+            else
+              ./gradlew assembleRelease --stacktrace --no-daemon --no-configuration-cache -Dkotlin.compiler.execution.strategy=in-process
+            fi
+            cd "$ORIG"
+          }
+
+          if [ "$TYPE" = "flutter" ]; then
+            if [ "${{ env.HAS_CPP }}" = "1" ]; then
+              flutter build apk --$BUILD_TYPE
+            else
+              flutter build apk --$BUILD_TYPE --target-platform android-arm,android-arm64
+            fi
+          elif [ "$TYPE" = "react-native" ]; then
+            if [ -d android ]; then build_gradle android; else build_gradle .; fi
+          elif [ "$TYPE" = "android-gradle" ] || [ "$TYPE" = "android-ndk" ]; then
+            if [ -d android ] && { [ -f android/gradlew ] || [ -f android/settings.gradle ] || [ -f android/settings.gradle.kts ]; }; then
+              build_gradle android
+            else
+              build_gradle .
+            fi
+          else
+            if [ -f pubspec.yaml ]; then
+              flutter pub get || true
+              flutter build apk --$BUILD_TYPE
+            else
+              build_gradle . || build_gradle android
+            fi
+          fi
+
+      - name: Locate APK
+        run: |
+          set -e
+          APK_FOUND=$(find "$GITHUB_WORKSPACE" -type f -name "*.apk" ! -name "*-unaligned.apk" | head -n 1)
+          [ -n "$APK_FOUND" ] || APK_FOUND=$(find "$GITHUB_WORKSPACE" -type f -name "*.apk" | head -n 1)
+          test -n "$APK_FOUND"
+          mkdir -p "$GITHUB_WORKSPACE/apk_out"
+          cp -f "$APK_FOUND" "$GITHUB_WORKSPACE/apk_out/app.apk"
+          SIZE=$(stat -c%s "$GITHUB_WORKSPACE/apk_out/app.apk")
+          echo "APK_SIZE=$SIZE" >> "$GITHUB_ENV"
+          ls -lh "$GITHUB_WORKSPACE/apk_out/app.apk"
+          file "$GITHUB_WORKSPACE/apk_out/app.apk"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: flutter-${{ github.event.inputs.build_type }}-${{ github.event.inputs.tag }}
+          path: apk_out/app.apk
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Attach APK to release
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+        run: |
+          TAG="${{ github.event.inputs.tag }}"
+          gh release upload "$TAG" "apk_out/app.apk" --repo "${{ github.repository }}" --clobber || echo "release upload skip"
+
+      - name: Send APK to Telegram
+        continue-on-error: true
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT: ${{ github.event.inputs.telegram_chat_id }}
+          TG_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TG_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          TG_SESSION: ${{ secrets.TELEGRAM_SESSION }}
+          APK_FILE: ${{ github.workspace }}/apk_out/app.apk
+          BUILD_TAG: ${{ github.event.inputs.tag }}
+          BUILD_TYPE: ${{ github.event.inputs.build_type }}
+        run: |
+          set +e
+          echo "=== Send APK to Telegram ==="
+          echo "chat_id: '${TG_CHAT}'"
+          SIZE=$(stat -c%s "$APK_FILE" 2>/dev/null || echo 0)
+          echo "APK size: $SIZE bytes"
+          CAPTION="BUILD BERHASIL | FAST ${BUILD_TYPE} | ${SIZE} bytes | ${BUILD_TAG}"
+          export CAPTION
+          LIMIT=45000000
+
+          if [ -z "$TG_CHAT" ]; then
+            echo "telegram_chat_id kosong — skip"
+            exit 0
+          fi
+
+          if [ "$SIZE" -lt "$LIMIT" ] && [ -n "$TG_TOKEN" ]; then
+            HTTP=$(curl -sS -o /tmp/tg_resp.json -w "%{http_code}" \
+              -F "chat_id=${TG_CHAT}" \
+              -F "caption=${CAPTION}" \
+              -F "document=@${APK_FILE}" \
+              "https://api.telegram.org/bot${TG_TOKEN}/sendDocument")
+            echo "Telegram BotAPI HTTP: ${HTTP}"
+            head -c 400 /tmp/tg_resp.json || true
+            if [ "${HTTP}" = "200" ]; then
+              echo "SUKSES: APK terkirim dari GitHub Actions"
+              exit 0
+            fi
+            echo "BotAPI gagal HTTP ${HTTP}"
+          else
+            echo "Skip BotAPI size=$SIZE"
+          fi
+
+          if [ -n "$TG_API_ID" ] && [ -n "$TG_API_HASH" ] && [ -n "$TG_SESSION" ]; then
+            echo "Coba Telethon (MTProto) untuk file besar..."
+            pip install -q telethon
+            printf '%s\n' \
+              'import asyncio, os' \
+              'from telethon import TelegramClient' \
+              'from telethon.sessions import StringSession' \
+              'api_id = int(os.environ["TG_API_ID"])' \
+              'api_hash = os.environ["TG_API_HASH"]' \
+              'session = os.environ.get("TG_SESSION", "").strip().replace("\\n", "").replace("\\r", "")' \
+              'chat = os.environ["TG_CHAT"]' \
+              'apk = os.environ["APK_FILE"]' \
+              'caption = os.environ.get("CAPTION") or "BUILD BERHASIL | FAST"' \
+              'try:' \
+              '    chat_id = int(chat)' \
+              'except Exception:' \
+              '    chat_id = chat' \
+              'async def main():' \
+              '    client = TelegramClient(StringSession(session), api_id, api_hash)' \
+              '    await client.connect()' \
+              '    if not await client.is_user_authorized():' \
+              '        print("TELETHON_SESSION tidak valid")' \
+              '        return 2' \
+              '    await client.send_file(chat_id, apk, caption=caption, force_document=True)' \
+              '    print("SUKSES: APK terkirim dari GitHub Actions (Telethon)")' \
+              '    await client.disconnect()' \
+              '    return 0' \
+              'raise SystemExit(asyncio.run(main()))' \
+              > /tmp/tg_send.py
+            python3 /tmp/tg_send.py
+            RC=$?
+            if [ $RC -eq 0 ]; then
+              echo "SUKSES: APK terkirim dari GitHub Actions (Telethon)"
+              exit 0
+            fi
+            echo "Telethon gagal exit=$RC — bot fallback"
+          else
+            echo "Secret Telethon belum lengkap — bot fallback unduh artifact"
+          fi
+          echo "GAGAL kirim dari Actions — bot akan fallback unduh artifact"
+          exit 0
