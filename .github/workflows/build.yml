@@ -279,10 +279,19 @@ jobs:
             } catch (Throwable ignored) {}
           }
           allprojects {
-            buildscript {
+            // Bungkus try/catch: project yang pakai settings.gradle.kts dengan
+            // dependencyResolutionManagement { repositoriesMode = PREFER_SETTINGS / FAIL_ON_PROJECT_REPOS }
+            // MENOLAK penambahan repo di level project — kalau tidak dibungkus, build
+            // langsung gagal total (termasuk Kotlin stdlib tidak ketemu, dll).
+            // Repo mirror tetap masuk lewat settingsEvaluated di atas untuk project jenis ini.
+            try {
+              buildscript {
+                repositories mirrors
+              }
+            } catch (Throwable ignored) {}
+            try {
               repositories mirrors
-            }
-            repositories mirrors
+            } catch (Throwable ignored) {}
           }
           EOF
           # Timeout lebih longgar saat rate-limit
