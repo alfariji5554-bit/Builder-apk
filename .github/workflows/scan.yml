@@ -60,179 +60,78 @@ jobs:
           set -e
           cd "${GITHUB_WORKSPACE}"
           mkdir -p scan_out
-          cat > scan.js <<'NODE_EOF'
-"use strict";
-const fs = require("fs");
-const path = require("path");
-const { execSync } = require("child_process");
-
-const ROOT = path.join(process.cwd(), "project_src");
-const OUT = path.join(process.cwd(), "scan_out");
-const tool = process.env.SCAN_TOOL || "analyze";
-const query = (process.env.SCAN_QUERY || "").trim();
-
-const JUNK = [
-  /(^|\/)node_modules(\/|$)/, /(^|\/)\.git(\/|$)/, /(^|\/)\.dart_tool(\/|$)/, /(^|\/)build(\/|$)/,
-  /(^|\/)\.gradle(\/|$)/, /(^|\/)\.idea(\/|$)/, /(^|\/)\.vscode(\/|$)/, /(^|\/)Pods(\/|$)/,
-  /(^|\/)DerivedData(\/|$)/, /(^|\/)__MACOSX(\/|$)/, /(^|\/)\.cache(\/|$)/, /(^|\/)__pycache__(\/|$)/,
-  /(^|\/)\.DS_Store$/, /(^|\/)Thumbs\.db$/, /\.log$/i, /\.class$/i, /\.pyc$/i,
-];
-const TEXT_EXT = /\.(js|mjs|cjs|ts|tsx|jsx|json|dart|yaml|yml|xml|html?|css|scss|md|txt|java|kt|kts|gradle|properties|py|php|rb|go|rs|c|h|cpp|sh|env|toml|ini|cfg|conf|sql|swift|plist|gitignore|lock)$/i;
-const SECRET_PATTERNS = [
-  ["Google API key", /AIza[0-9A-Za-z_\-]{35}/],
-  ["AWS access key", /AKIA[0-9A-Z]{16}/],
-  ["GitHub token", /gh[pousr]_[A-Za-z0-9]{30,}/],
-  ["Telegram bot token", /\b\d{8,10}:[A-Za-z0-9_-]{35}\b/],
-  ["OpenAI/sk key", /\bsk-[A-Za-z0-9_\-]{20,}/],
-  ["Private key", /-----BEGIN (?:RSA |EC |OPENSSH |)PRIVATE KEY-----/],
-  ["Slack token", /xox[baprs]-[A-Za-z0-9-]{10,}/],
-  ["Password/secret literal", /(?:password|passwd|secret|api[_-]?key|token)\s*[:=]\s*["'][^"'\s]{8,}["']/i],
-];
-const SECRET_FILES = /(\.jks|\.keystore|\.p12|\.pfx|\.pem|(^|\/)key\.properties|(^|\/)\.env(\.\w+)?|google-services\.json|GoogleService-Info\.plist|(^|\/)id_rsa)$/i;
-
-const mb = (b) => (b / 1024 / 1024).toFixed(2) + " MB";
-const kb = (b) => (b >= 1048576 ? mb(b) : (b / 1024).toFixed(1) + " KB");
-const cell = (s) => String(s).replace(/\|/g, "\\|").replace(/\n/g, " ").slice(0, 120);
-
-function walk(dir, base) {
-  const out = [];
-  for (const name of fs.readdirSync(dir)) {
-    const full = path.join(dir, name);
-    const rel = base ? base + "/" + name : name;
-    let st; try { st = fs.lstatSync(full); } catch (_) { continue; }
-    if (st.isSymbolicLink()) continue;
-    if (st.isDirectory()) { out.push({ rel, dir: true, size: 0 }); out.push(...walk(full, rel)); }
-    else out.push({ rel, dir: false, size: st.size, full });
-  }
-  return out;
-}
-
-function detectStack(names) {
-  const has = (re) => names.some((n) => re.test(n));
-  const st = [];
-  if (has(/(^|\/)pubspec\.yaml$/)) st.push("Flutter/Dart");
-  if (has(/(^|\/)package\.json$/)) st.push("Node.js");
-  if (has(/(^|\/)requirements\.txt$|(^|\/)pyproject\.toml$/)) st.push("Python");
-  if (has(/(^|\/)build\.gradle(\.kts)?$/) && !has(/pubspec\.yaml$/)) st.push("Android/Gradle");
-  if (has(/(^|\/)composer\.json$/)) st.push("PHP");
-  if (has(/(^|\/)go\.mod$/)) st.push("Go");
-  if (has(/(^|\/)Cargo\.toml$/)) st.push("Rust");
-  if (has(/(^|\/)index\.html$/)) st.push("Web statis");
-  return st.length ? st.join(", ") : "Tidak terdeteksi";
-}
-
-function writeReport(md) { fs.writeFileSync(path.join(OUT, "report.md"), md); }
-
-function runAnalyze() {
-  const all = walk(ROOT, "");
-  const files = all.filter((x) => !x.dir);
-  const total = files.reduce((a, f) => a + f.size, 0);
-  const ext = {};
-  for (const f of files) { const m = /\.([A-Za-z0-9]+)$/.exec(f.rel); const k = m ? "." + m[1].toLowerCase() : "(tanpa ekstensi)"; ext[k] = ext[k] || { n: 0, b: 0 }; ext[k].n++; ext[k].b += f.size; }
-  const topExt = Object.entries(ext).sort((a, b) => b[1].b - a[1].b).slice(0, 8);
-  const big = [...files].sort((a, b) => b.size - a.size).slice(0, 8);
-  const junk = files.filter((f) => JUNK.some((r) => r.test(f.rel)));
-  const junkB = junk.reduce((a, f) => a + f.size, 0);
-  const sec = files.filter((f) => SECRET_FILES.test(f.rel));
-  let md = `## Analisis Project\n\n| Info | Nilai |\n|---|---|\n| Stack | ${detectStack(files.map((f) => f.rel))} |\n| Jumlah file | ${files.length} |\n| Ukuran isi | ${mb(total)} |\n| Sampah (bisa dibuang) | ${junk.length} file - ${mb(junkB)} |\n\n`;
-  md += `### Ekstensi terbesar\n\n| Ekstensi | File | Ukuran |\n|---|--:|--:|\n${topExt.map(([k, v]) => `| ${k} | ${v.n} | ${kb(v.b)} |`).join("\n")}\n\n`;
-  md += `### File terbesar\n\n| File | Ukuran |\n|---|--:|\n${big.map((f) => `| ${cell(f.rel)} | ${kb(f.size)} |`).join("\n")}\n\n`;
-  md += `### Pemeriksaan\n\n- [${junk.length ? " " : "x"}] Bebas file sampah${junk.length ? ` (${junk.length} file)` : ""}\n- [${sec.length ? " " : "x"}] Tidak ada file rahasia${sec.length ? ` (${sec.length} file)` : ""}\n- [x] Diproses di GitHub Actions (bukan server bot)\n`;
-  writeReport(md);
-}
-
-function runClean() {
-  const all = walk(ROOT, "");
-  const cleanDir = path.join(process.cwd(), "project_clean");
-  fs.mkdirSync(cleanDir, { recursive: true });
-  let kept = 0, removed = 0, remB = 0, keepB = 0;
-  const removedBy = {};
-  for (const x of all) {
-    if (x.dir) continue;
-    const rule = JUNK.find((r) => r.test(x.rel));
-    if (rule) { removed++; remB += x.size; const k = (x.rel.match(/(node_modules|\.git|\.dart_tool|build|\.gradle|\.idea|\.vscode|Pods|DerivedData|__MACOSX|\.cache|__pycache__)(\/|$)/) || [null, "lainnya"])[1]; removedBy[k] = (removedBy[k] || 0) + 1; continue; }
-    const dest = path.join(cleanDir, x.rel);
-    fs.mkdirSync(path.dirname(dest), { recursive: true });
-    fs.copyFileSync(x.full, dest);
-    kept++; keepB += x.size;
-  }
-  execSync(`cd ${JSON.stringify(cleanDir)} && zip -qr ${JSON.stringify(path.join(OUT, "output.zip"))} .`, { shell: "/bin/bash" });
-  const outSize = fs.statSync(path.join(OUT, "output.zip")).size;
-  const total = remB + keepB;
-  const rows = Object.entries(removedBy).sort((a, b) => b[1] - a[1]).map(([k, n]) => `| ${cell(k)} | ${n} |`).join("\n") || "| (tidak ada) | 0 |";
-  const md = `## Bersihkan ZIP\n\n| Info | Nilai |\n|---|---|\n| File dipertahankan | ${kept} (${kb(keepB)}) |\n| File dibuang | ${removed} (${kb(remB)}) |\n| ZIP baru | ${kb(outSize)} |\n| Hemat isi | ${total ? Math.round((remB / total) * 100) : 0}% |\n\n### Yang dibuang\n\n| Asal | File |\n|---|--:|\n${rows}\n\n- [x] ZIP bersih dibuat di GitHub Actions\n- [${removed ? "x" : " "}] Ada sampah yang dibuang\n`;
-  writeReport(md);
-}
-
-function runTree() {
-  const all = walk(ROOT, "").sort((a, b) => a.rel.localeCompare(b.rel));
-  const files = all.filter((x) => !x.dir);
-  const total = files.reduce((a, f) => a + f.size, 0);
-  const lines = [`# project · ${files.length} file - ${mb(total)}`, ""];
-  for (const x of all) {
-    const depth = x.rel.split("/").length - 1;
-    lines.push("  ".repeat(depth) + (x.dir ? "[D] " : "- ") + x.rel.split("/").pop() + (x.dir ? "/" : `  (${kb(x.size)})`));
-  }
-  fs.mkdirSync(OUT, { recursive: true });
-  fs.writeFileSync(path.join(OUT, "tree.txt"), lines.join("\n"));
-  const top = {};
-  for (const n of all.map((x) => x.rel)) { const t = n.split("/")[0]; top[t] = (top[t] || 0) + 1; }
-  const rows = Object.entries(top).sort((a, b) => b[1] - a[1]).slice(0, 12).map(([k, n]) => `| ${cell(k)} | ${n} |`).join("\n");
-  const md = `## Daftar File\n\n| Info | Nilai |\n|---|---|\n| Total entri | ${all.length} |\n| Ukuran isi | ${mb(total)} |\n\n### Isi teratas\n\n| Folder / file | Entri |\n|---|--:|\n${rows}\n\n- [x] tree.txt dibuat di GitHub Actions\n`;
-  writeReport(md);
-}
-
-function runFind() {
-  const all = walk(ROOT, "");
-  const q = query.toLowerCase();
-  if (!q) { writeReport("## Cari Teks\n\nKata kunci kosong."); return; }
-  let scanned = 0, skipped = 0, totalHits = 0;
-  const hits = [];
-  for (const x of all) {
-    if (x.dir) continue;
-    if (!TEXT_EXT.test(x.rel) || x.size > 2 * 1024 * 1024) { skipped++; continue; }
-    scanned++;
-    let txt; try { txt = fs.readFileSync(x.full, "utf8"); } catch (_) { continue; }
-    if (txt.indexOf("\u0000") >= 0) continue;
-    const lines = txt.split("\n");
-    for (let i = 0; i < lines.length; i++) {
-      if (lines[i].toLowerCase().includes(q)) { totalHits++; if (hits.length < 40) hits.push({ f: x.rel, ln: i + 1, t: lines[i].trim() }); }
-    }
-  }
-  const rows = hits.map((h) => `| ${cell(h.f)} | ${h.ln} | \`${cell(h.t).replace(/`/g, "'").slice(0, 80)}\` |`).join("\n") || "| - | - | tidak ditemukan |";
-  const md = `## Cari Teks\n\n| Info | Nilai |\n|---|---|\n| Kata kunci | \`${cell(query).replace(/`/g, "'")}\` |\n| File diperiksa | ${scanned} |\n| Dilewati (biner/besar) | ${skipped} |\n| Total cocok | ${totalHits} |\n\n### Hasil${totalHits > hits.length ? ` (${hits.length} pertama)` : ""}\n\n| File | Baris | Isi |\n|---|--:|---|\n${rows}\n\n- [${totalHits ? "x" : " "}] Ada hasil\n`;
-  writeReport(md);
-}
-
-function runSecrets() {
-  const all = walk(ROOT, "");
-  const fileHits = all.filter((x) => !x.dir && SECRET_FILES.test(x.rel));
-  const found = [];
-  for (const x of all) {
-    if (x.dir || !TEXT_EXT.test(x.rel) || x.size > 2 * 1024 * 1024) continue;
-    let txt; try { txt = fs.readFileSync(x.full, "utf8"); } catch (_) { continue; }
-    const lines = txt.split("\n");
-    for (let i = 0; i < lines.length && found.length < 60; i++) {
-      for (const [label, re] of SECRET_PATTERNS) {
-        const m = re.exec(lines[i]);
-        if (m) { const v = m[0]; found.push({ f: x.rel, ln: i + 1, label, mask: v.slice(0, 4) + "..." + v.slice(-3) }); break; }
-      }
-    }
-  }
-  const rows = found.map((h) => `| ${cell(h.f)} | ${h.ln} | ${h.label} | \`${h.mask.replace(/`/g, "'")}\` |`).join("\n") || "| - | - | tidak ada | - |";
-  const frows = fileHits.slice(0, 20).map((x) => `| ${cell(x.rel)} | ${kb(x.size)} |`).join("\n") || "| (tidak ada) | - |";
-  const md = `## Scan Rahasia\n\n| Info | Nilai |\n|---|---|\n| Temuan di kode | ${found.length} |\n| File sensitif | ${fileHits.length} |\n\n### Kunci / token di dalam file\n\n| File | Baris | Jenis | Cuplikan (disamarkan) |\n|---|--:|---|---|\n${rows}\n\n### File sensitif\n\n| File | Ukuran |\n|---|--:|\n${frows}\n\n- [${found.length ? " " : "x"}] Tidak ada kunci/token terbuka\n- [${fileHits.length ? " " : "x"}] Tidak ada keystore/.env terbawa\n- [x] Diproses di GitHub Actions, isi kunci tidak ditampilkan penuh\n`;
-  writeReport(md);
-}
-
-fs.mkdirSync(OUT, { recursive: true });
-if (tool === "clean") runClean();
-else if (tool === "tree") runTree();
-else if (tool === "find") runFind();
-else if (tool === "secrets") runSecrets();
-else runAnalyze();
-console.log("scan selesai:", tool);
-NODE_EOF
+          SCAN_JS_B64=""
+          SCAN_JS_B64="${SCAN_JS_B64}InVzZSBzdHJpY3QiOwpjb25zdCBmcyA9IHJlcXVpcmUoImZzIik7CmNvbnN0IHBhdGggPSByZXF1aXJlKCJwYXRoIik7CmNvbnN0IHsgZXhlY1N5bmMgfSA9IHJlcXVpcmUoImNoaWxkX3Byb2Nlc3MiKTsKCmNvbnN0IFJPT1QgPSBwYXRoLmpvaW4ocHJvY2Vzcy5j"
+          SCAN_JS_B64="${SCAN_JS_B64}d2QoKSwgInByb2plY3Rfc3JjIik7CmNvbnN0IE9VVCA9IHBhdGguam9pbihwcm9jZXNzLmN3ZCgpLCAic2Nhbl9vdXQiKTsKY29uc3QgdG9vbCA9IHByb2Nlc3MuZW52LlNDQU5fVE9PTCB8fCAiYW5hbHl6ZSI7CmNvbnN0IHF1ZXJ5ID0gKHByb2Nlc3MuZW52LlND"
+          SCAN_JS_B64="${SCAN_JS_B64}QU5fUVVFUlkgfHwgIiIpLnRyaW0oKTsKCmNvbnN0IEpVTksgPSBbCiAgLyhefFwvKW5vZGVfbW9kdWxlcyhcL3wkKS8sIC8oXnxcLylcLmdpdChcL3wkKS8sIC8oXnxcLylcLmRhcnRfdG9vbChcL3wkKS8sIC8oXnxcLylidWlsZChcL3wkKS8sCiAgLyhefFwvKVwu"
+          SCAN_JS_B64="${SCAN_JS_B64}Z3JhZGxlKFwvfCQpLywgLyhefFwvKVwuaWRlYShcL3wkKS8sIC8oXnxcLylcLnZzY29kZShcL3wkKS8sIC8oXnxcLylQb2RzKFwvfCQpLywKICAvKF58XC8pRGVyaXZlZERhdGEoXC98JCkvLCAvKF58XC8pX19NQUNPU1goXC98JCkvLCAvKF58XC8pXC5jYWNoZShc"
+          SCAN_JS_B64="${SCAN_JS_B64}L3wkKS8sIC8oXnxcLylfX3B5Y2FjaGVfXyhcL3wkKS8sCiAgLyhefFwvKVwuRFNfU3RvcmUkLywgLyhefFwvKVRodW1ic1wuZGIkLywgL1wubG9nJC9pLCAvXC5jbGFzcyQvaSwgL1wucHljJC9pLApdOwpjb25zdCBURVhUX0VYVCA9IC9cLihqc3xtanN8Y2pzfHRz"
+          SCAN_JS_B64="${SCAN_JS_B64}fHRzeHxqc3h8anNvbnxkYXJ0fHlhbWx8eW1sfHhtbHxodG1sP3xjc3N8c2Nzc3xtZHx0eHR8amF2YXxrdHxrdHN8Z3JhZGxlfHByb3BlcnRpZXN8cHl8cGhwfHJifGdvfHJzfGN8aHxjcHB8c2h8ZW52fHRvbWx8aW5pfGNmZ3xjb25mfHNxbHxzd2lmdHxwbGlzdHxn"
+          SCAN_JS_B64="${SCAN_JS_B64}aXRpZ25vcmV8bG9jaykkL2k7CmNvbnN0IFNFQ1JFVF9QQVRURVJOUyA9IFsKICBbIkdvb2dsZSBBUEkga2V5IiwgL0FJemFbMC05QS1aYS16X1wtXXszNX0vXSwKICBbIkFXUyBhY2Nlc3Mga2V5IiwgL0FLSUFbMC05QS1aXXsxNn0vXSwKICBbIkdpdEh1YiB0b2tl"
+          SCAN_JS_B64="${SCAN_JS_B64}biIsIC9naFtwb3Vzcl1fW0EtWmEtejAtOV17MzAsfS9dLAogIFsiVGVsZWdyYW0gYm90IHRva2VuIiwgL1xiXGR7OCwxMH06W0EtWmEtejAtOV8tXXszNX1cYi9dLAogIFsiT3BlbkFJL3NrIGtleSIsIC9cYnNrLVtBLVphLXowLTlfXC1dezIwLH0vXSwKICBbIlBy"
+          SCAN_JS_B64="${SCAN_JS_B64}aXZhdGUga2V5IiwgLy0tLS0tQkVHSU4gKD86UlNBIHxFQyB8T1BFTlNTSCB8KVBSSVZBVEUgS0VZLS0tLS0vXSwKICBbIlNsYWNrIHRva2VuIiwgL3hveFtiYXByc10tW0EtWmEtejAtOS1dezEwLH0vXSwKICBbIlBhc3N3b3JkL3NlY3JldCBsaXRlcmFsIiwgLyg/"
+          SCAN_JS_B64="${SCAN_JS_B64}OnBhc3N3b3JkfHBhc3N3ZHxzZWNyZXR8YXBpW18tXT9rZXl8dG9rZW4pXHMqWzo9XVxzKlsiJ11bXiInXHNdezgsfVsiJ10vaV0sCl07CmNvbnN0IFNFQ1JFVF9GSUxFUyA9IC8oXC5qa3N8XC5rZXlzdG9yZXxcLnAxMnxcLnBmeHxcLnBlbXwoXnxcLylrZXlcLnBy"
+          SCAN_JS_B64="${SCAN_JS_B64}b3BlcnRpZXN8KF58XC8pXC5lbnYoXC5cdyspP3xnb29nbGUtc2VydmljZXNcLmpzb258R29vZ2xlU2VydmljZS1JbmZvXC5wbGlzdHwoXnxcLylpZF9yc2EpJC9pOwoKY29uc3QgbWIgPSAoYikgPT4gKGIgLyAxMDI0IC8gMTAyNCkudG9GaXhlZCgyKSArICIgTUIi"
+          SCAN_JS_B64="${SCAN_JS_B64}Owpjb25zdCBrYiA9IChiKSA9PiAoYiA+PSAxMDQ4NTc2ID8gbWIoYikgOiAoYiAvIDEwMjQpLnRvRml4ZWQoMSkgKyAiIEtCIik7CmNvbnN0IGNlbGwgPSAocykgPT4gU3RyaW5nKHMpLnJlcGxhY2UoL1x8L2csICJcXHwiKS5yZXBsYWNlKC9cbi9nLCAiICIpLnNs"
+          SCAN_JS_B64="${SCAN_JS_B64}aWNlKDAsIDEyMCk7CgpmdW5jdGlvbiB3YWxrKGRpciwgYmFzZSkgewogIGNvbnN0IG91dCA9IFtdOwogIGZvciAoY29uc3QgbmFtZSBvZiBmcy5yZWFkZGlyU3luYyhkaXIpKSB7CiAgICBjb25zdCBmdWxsID0gcGF0aC5qb2luKGRpciwgbmFtZSk7CiAgICBjb25z"
+          SCAN_JS_B64="${SCAN_JS_B64}dCByZWwgPSBiYXNlID8gYmFzZSArICIvIiArIG5hbWUgOiBuYW1lOwogICAgbGV0IHN0OyB0cnkgeyBzdCA9IGZzLmxzdGF0U3luYyhmdWxsKTsgfSBjYXRjaCAoXykgeyBjb250aW51ZTsgfQogICAgaWYgKHN0LmlzU3ltYm9saWNMaW5rKCkpIGNvbnRpbnVlOwog"
+          SCAN_JS_B64="${SCAN_JS_B64}ICAgaWYgKHN0LmlzRGlyZWN0b3J5KCkpIHsgb3V0LnB1c2goeyByZWwsIGRpcjogdHJ1ZSwgc2l6ZTogMCB9KTsgb3V0LnB1c2goLi4ud2FsayhmdWxsLCByZWwpKTsgfQogICAgZWxzZSBvdXQucHVzaCh7IHJlbCwgZGlyOiBmYWxzZSwgc2l6ZTogc3Quc2l6ZSwg"
+          SCAN_JS_B64="${SCAN_JS_B64}ZnVsbCB9KTsKICB9CiAgcmV0dXJuIG91dDsKfQoKZnVuY3Rpb24gZGV0ZWN0U3RhY2sobmFtZXMpIHsKICBjb25zdCBoYXMgPSAocmUpID0+IG5hbWVzLnNvbWUoKG4pID0+IHJlLnRlc3QobikpOwogIGNvbnN0IHN0ID0gW107CiAgaWYgKGhhcygvKF58XC8pcHVi"
+          SCAN_JS_B64="${SCAN_JS_B64}c3BlY1wueWFtbCQvKSkgc3QucHVzaCgiRmx1dHRlci9EYXJ0Iik7CiAgaWYgKGhhcygvKF58XC8pcGFja2FnZVwuanNvbiQvKSkgc3QucHVzaCgiTm9kZS5qcyIpOwogIGlmIChoYXMoLyhefFwvKXJlcXVpcmVtZW50c1wudHh0JHwoXnxcLylweXByb2plY3RcLnRv"
+          SCAN_JS_B64="${SCAN_JS_B64}bWwkLykpIHN0LnB1c2goIlB5dGhvbiIpOwogIGlmIChoYXMoLyhefFwvKWJ1aWxkXC5ncmFkbGUoXC5rdHMpPyQvKSAmJiAhaGFzKC9wdWJzcGVjXC55YW1sJC8pKSBzdC5wdXNoKCJBbmRyb2lkL0dyYWRsZSIpOwogIGlmIChoYXMoLyhefFwvKWNvbXBvc2VyXC5q"
+          SCAN_JS_B64="${SCAN_JS_B64}c29uJC8pKSBzdC5wdXNoKCJQSFAiKTsKICBpZiAoaGFzKC8oXnxcLylnb1wubW9kJC8pKSBzdC5wdXNoKCJHbyIpOwogIGlmIChoYXMoLyhefFwvKUNhcmdvXC50b21sJC8pKSBzdC5wdXNoKCJSdXN0Iik7CiAgaWYgKGhhcygvKF58XC8paW5kZXhcLmh0bWwkLykp"
+          SCAN_JS_B64="${SCAN_JS_B64}IHN0LnB1c2goIldlYiBzdGF0aXMiKTsKICByZXR1cm4gc3QubGVuZ3RoID8gc3Quam9pbigiLCAiKSA6ICJUaWRhayB0ZXJkZXRla3NpIjsKfQoKZnVuY3Rpb24gd3JpdGVSZXBvcnQobWQpIHsgZnMud3JpdGVGaWxlU3luYyhwYXRoLmpvaW4oT1VULCAicmVwb3J0"
+          SCAN_JS_B64="${SCAN_JS_B64}Lm1kIiksIG1kKTsgfQoKZnVuY3Rpb24gcnVuQW5hbHl6ZSgpIHsKICBjb25zdCBhbGwgPSB3YWxrKFJPT1QsICIiKTsKICBjb25zdCBmaWxlcyA9IGFsbC5maWx0ZXIoKHgpID0+ICF4LmRpcik7CiAgY29uc3QgdG90YWwgPSBmaWxlcy5yZWR1Y2UoKGEsIGYpID0+"
+          SCAN_JS_B64="${SCAN_JS_B64}IGEgKyBmLnNpemUsIDApOwogIGNvbnN0IGV4dCA9IHt9OwogIGZvciAoY29uc3QgZiBvZiBmaWxlcykgeyBjb25zdCBtID0gL1wuKFtBLVphLXowLTldKykkLy5leGVjKGYucmVsKTsgY29uc3QgayA9IG0gPyAiLiIgKyBtWzFdLnRvTG93ZXJDYXNlKCkgOiAiKHRh"
+          SCAN_JS_B64="${SCAN_JS_B64}bnBhIGVrc3RlbnNpKSI7IGV4dFtrXSA9IGV4dFtrXSB8fCB7IG46IDAsIGI6IDAgfTsgZXh0W2tdLm4rKzsgZXh0W2tdLmIgKz0gZi5zaXplOyB9CiAgY29uc3QgdG9wRXh0ID0gT2JqZWN0LmVudHJpZXMoZXh0KS5zb3J0KChhLCBiKSA9PiBiWzFdLmIgLSBhWzFd"
+          SCAN_JS_B64="${SCAN_JS_B64}LmIpLnNsaWNlKDAsIDgpOwogIGNvbnN0IGJpZyA9IFsuLi5maWxlc10uc29ydCgoYSwgYikgPT4gYi5zaXplIC0gYS5zaXplKS5zbGljZSgwLCA4KTsKICBjb25zdCBqdW5rID0gZmlsZXMuZmlsdGVyKChmKSA9PiBKVU5LLnNvbWUoKHIpID0+IHIudGVzdChmLnJl"
+          SCAN_JS_B64="${SCAN_JS_B64}bCkpKTsKICBjb25zdCBqdW5rQiA9IGp1bmsucmVkdWNlKChhLCBmKSA9PiBhICsgZi5zaXplLCAwKTsKICBjb25zdCBzZWMgPSBmaWxlcy5maWx0ZXIoKGYpID0+IFNFQ1JFVF9GSUxFUy50ZXN0KGYucmVsKSk7CiAgbGV0IG1kID0gYCMjIEFuYWxpc2lzIFByb2pl"
+          SCAN_JS_B64="${SCAN_JS_B64}Y3RcblxufCBJbmZvIHwgTmlsYWkgfFxufC0tLXwtLS18XG58IFN0YWNrIHwgJHtkZXRlY3RTdGFjayhmaWxlcy5tYXAoKGYpID0+IGYucmVsKSl9IHxcbnwgSnVtbGFoIGZpbGUgfCAke2ZpbGVzLmxlbmd0aH0gfFxufCBVa3VyYW4gaXNpIHwgJHttYih0b3RhbCl9"
+          SCAN_JS_B64="${SCAN_JS_B64}IHxcbnwgU2FtcGFoIChiaXNhIGRpYnVhbmcpIHwgJHtqdW5rLmxlbmd0aH0gZmlsZSAtICR7bWIoanVua0IpfSB8XG5cbmA7CiAgbWQgKz0gYCMjIyBFa3N0ZW5zaSB0ZXJiZXNhclxuXG58IEVrc3RlbnNpIHwgRmlsZSB8IFVrdXJhbiB8XG58LS0tfC0tOnwtLTp8"
+          SCAN_JS_B64="${SCAN_JS_B64}XG4ke3RvcEV4dC5tYXAoKFtrLCB2XSkgPT4gYHwgJHtrfSB8ICR7di5ufSB8ICR7a2Iodi5iKX0gfGApLmpvaW4oIlxuIil9XG5cbmA7CiAgbWQgKz0gYCMjIyBGaWxlIHRlcmJlc2FyXG5cbnwgRmlsZSB8IFVrdXJhbiB8XG58LS0tfC0tOnxcbiR7YmlnLm1hcCgo"
+          SCAN_JS_B64="${SCAN_JS_B64}ZikgPT4gYHwgJHtjZWxsKGYucmVsKX0gfCAke2tiKGYuc2l6ZSl9IHxgKS5qb2luKCJcbiIpfVxuXG5gOwogIG1kICs9IGAjIyMgUGVtZXJpa3NhYW5cblxuLSBbJHtqdW5rLmxlbmd0aCA/ICIgIiA6ICJ4In1dIEJlYmFzIGZpbGUgc2FtcGFoJHtqdW5rLmxlbmd0"
+          SCAN_JS_B64="${SCAN_JS_B64}aCA/IGAgKCR7anVuay5sZW5ndGh9IGZpbGUpYCA6ICIifVxuLSBbJHtzZWMubGVuZ3RoID8gIiAiIDogIngifV0gVGlkYWsgYWRhIGZpbGUgcmFoYXNpYSR7c2VjLmxlbmd0aCA/IGAgKCR7c2VjLmxlbmd0aH0gZmlsZSlgIDogIiJ9XG4tIFt4XSBEaXByb3NlcyBk"
+          SCAN_JS_B64="${SCAN_JS_B64}aSBHaXRIdWIgQWN0aW9ucyAoYnVrYW4gc2VydmVyIGJvdClcbmA7CiAgd3JpdGVSZXBvcnQobWQpOwp9CgpmdW5jdGlvbiBydW5DbGVhbigpIHsKICBjb25zdCBhbGwgPSB3YWxrKFJPT1QsICIiKTsKICBjb25zdCBjbGVhbkRpciA9IHBhdGguam9pbihwcm9jZXNz"
+          SCAN_JS_B64="${SCAN_JS_B64}LmN3ZCgpLCAicHJvamVjdF9jbGVhbiIpOwogIGZzLm1rZGlyU3luYyhjbGVhbkRpciwgeyByZWN1cnNpdmU6IHRydWUgfSk7CiAgbGV0IGtlcHQgPSAwLCByZW1vdmVkID0gMCwgcmVtQiA9IDAsIGtlZXBCID0gMDsKICBjb25zdCByZW1vdmVkQnkgPSB7fTsKICBm"
+          SCAN_JS_B64="${SCAN_JS_B64}b3IgKGNvbnN0IHggb2YgYWxsKSB7CiAgICBpZiAoeC5kaXIpIGNvbnRpbnVlOwogICAgY29uc3QgcnVsZSA9IEpVTksuZmluZCgocikgPT4gci50ZXN0KHgucmVsKSk7CiAgICBpZiAocnVsZSkgeyByZW1vdmVkKys7IHJlbUIgKz0geC5zaXplOyBjb25zdCBrID0g"
+          SCAN_JS_B64="${SCAN_JS_B64}KHgucmVsLm1hdGNoKC8obm9kZV9tb2R1bGVzfFwuZ2l0fFwuZGFydF90b29sfGJ1aWxkfFwuZ3JhZGxlfFwuaWRlYXxcLnZzY29kZXxQb2RzfERlcml2ZWREYXRhfF9fTUFDT1NYfFwuY2FjaGV8X19weWNhY2hlX18pKFwvfCQpLykgfHwgW251bGwsICJsYWlubnlh"
+          SCAN_JS_B64="${SCAN_JS_B64}Il0pWzFdOyByZW1vdmVkQnlba10gPSAocmVtb3ZlZEJ5W2tdIHx8IDApICsgMTsgY29udGludWU7IH0KICAgIGNvbnN0IGRlc3QgPSBwYXRoLmpvaW4oY2xlYW5EaXIsIHgucmVsKTsKICAgIGZzLm1rZGlyU3luYyhwYXRoLmRpcm5hbWUoZGVzdCksIHsgcmVjdXJz"
+          SCAN_JS_B64="${SCAN_JS_B64}aXZlOiB0cnVlIH0pOwogICAgZnMuY29weUZpbGVTeW5jKHguZnVsbCwgZGVzdCk7CiAgICBrZXB0Kys7IGtlZXBCICs9IHguc2l6ZTsKICB9CiAgZXhlY1N5bmMoYGNkICR7SlNPTi5zdHJpbmdpZnkoY2xlYW5EaXIpfSAmJiB6aXAgLXFyICR7SlNPTi5zdHJpbmdp"
+          SCAN_JS_B64="${SCAN_JS_B64}ZnkocGF0aC5qb2luKE9VVCwgIm91dHB1dC56aXAiKSl9IC5gLCB7IHNoZWxsOiAiL2Jpbi9iYXNoIiB9KTsKICBjb25zdCBvdXRTaXplID0gZnMuc3RhdFN5bmMocGF0aC5qb2luKE9VVCwgIm91dHB1dC56aXAiKSkuc2l6ZTsKICBjb25zdCB0b3RhbCA9IHJlbUIg"
+          SCAN_JS_B64="${SCAN_JS_B64}KyBrZWVwQjsKICBjb25zdCByb3dzID0gT2JqZWN0LmVudHJpZXMocmVtb3ZlZEJ5KS5zb3J0KChhLCBiKSA9PiBiWzFdIC0gYVsxXSkubWFwKChbaywgbl0pID0+IGB8ICR7Y2VsbChrKX0gfCAke259IHxgKS5qb2luKCJcbiIpIHx8ICJ8ICh0aWRhayBhZGEpIHwg"
+          SCAN_JS_B64="${SCAN_JS_B64}MCB8IjsKICBjb25zdCBtZCA9IGAjIyBCZXJzaWhrYW4gWklQXG5cbnwgSW5mbyB8IE5pbGFpIHxcbnwtLS18LS0tfFxufCBGaWxlIGRpcGVydGFoYW5rYW4gfCAke2tlcHR9ICgke2tiKGtlZXBCKX0pIHxcbnwgRmlsZSBkaWJ1YW5nIHwgJHtyZW1vdmVkfSAoJHtr"
+          SCAN_JS_B64="${SCAN_JS_B64}YihyZW1CKX0pIHxcbnwgWklQIGJhcnUgfCAke2tiKG91dFNpemUpfSB8XG58IEhlbWF0IGlzaSB8ICR7dG90YWwgPyBNYXRoLnJvdW5kKChyZW1CIC8gdG90YWwpICogMTAwKSA6IDB9JSB8XG5cbiMjIyBZYW5nIGRpYnVhbmdcblxufCBBc2FsIHwgRmlsZSB8XG58"
+          SCAN_JS_B64="${SCAN_JS_B64}LS0tfC0tOnxcbiR7cm93c31cblxuLSBbeF0gWklQIGJlcnNpaCBkaWJ1YXQgZGkgR2l0SHViIEFjdGlvbnNcbi0gWyR7cmVtb3ZlZCA/ICJ4IiA6ICIgIn1dIEFkYSBzYW1wYWggeWFuZyBkaWJ1YW5nXG5gOwogIHdyaXRlUmVwb3J0KG1kKTsKfQoKZnVuY3Rpb24g"
+          SCAN_JS_B64="${SCAN_JS_B64}cnVuVHJlZSgpIHsKICBjb25zdCBhbGwgPSB3YWxrKFJPT1QsICIiKS5zb3J0KChhLCBiKSA9PiBhLnJlbC5sb2NhbGVDb21wYXJlKGIucmVsKSk7CiAgY29uc3QgZmlsZXMgPSBhbGwuZmlsdGVyKCh4KSA9PiAheC5kaXIpOwogIGNvbnN0IHRvdGFsID0gZmlsZXMu"
+          SCAN_JS_B64="${SCAN_JS_B64}cmVkdWNlKChhLCBmKSA9PiBhICsgZi5zaXplLCAwKTsKICBjb25zdCBsaW5lcyA9IFtgIyBwcm9qZWN0IMK3ICR7ZmlsZXMubGVuZ3RofSBmaWxlIC0gJHttYih0b3RhbCl9YCwgIiJdOwogIGZvciAoY29uc3QgeCBvZiBhbGwpIHsKICAgIGNvbnN0IGRlcHRoID0g"
+          SCAN_JS_B64="${SCAN_JS_B64}eC5yZWwuc3BsaXQoIi8iKS5sZW5ndGggLSAxOwogICAgbGluZXMucHVzaCgiICAiLnJlcGVhdChkZXB0aCkgKyAoeC5kaXIgPyAiW0RdICIgOiAiLSAiKSArIHgucmVsLnNwbGl0KCIvIikucG9wKCkgKyAoeC5kaXIgPyAiLyIgOiBgICAoJHtrYih4LnNpemUpfSlg"
+          SCAN_JS_B64="${SCAN_JS_B64}KSk7CiAgfQogIGZzLm1rZGlyU3luYyhPVVQsIHsgcmVjdXJzaXZlOiB0cnVlIH0pOwogIGZzLndyaXRlRmlsZVN5bmMocGF0aC5qb2luKE9VVCwgInRyZWUudHh0IiksIGxpbmVzLmpvaW4oIlxuIikpOwogIGNvbnN0IHRvcCA9IHt9OwogIGZvciAoY29uc3QgbiBv"
+          SCAN_JS_B64="${SCAN_JS_B64}ZiBhbGwubWFwKCh4KSA9PiB4LnJlbCkpIHsgY29uc3QgdCA9IG4uc3BsaXQoIi8iKVswXTsgdG9wW3RdID0gKHRvcFt0XSB8fCAwKSArIDE7IH0KICBjb25zdCByb3dzID0gT2JqZWN0LmVudHJpZXModG9wKS5zb3J0KChhLCBiKSA9PiBiWzFdIC0gYVsxXSkuc2xp"
+          SCAN_JS_B64="${SCAN_JS_B64}Y2UoMCwgMTIpLm1hcCgoW2ssIG5dKSA9PiBgfCAke2NlbGwoayl9IHwgJHtufSB8YCkuam9pbigiXG4iKTsKICBjb25zdCBtZCA9IGAjIyBEYWZ0YXIgRmlsZVxuXG58IEluZm8gfCBOaWxhaSB8XG58LS0tfC0tLXxcbnwgVG90YWwgZW50cmkgfCAke2FsbC5sZW5n"
+          SCAN_JS_B64="${SCAN_JS_B64}dGh9IHxcbnwgVWt1cmFuIGlzaSB8ICR7bWIodG90YWwpfSB8XG5cbiMjIyBJc2kgdGVyYXRhc1xuXG58IEZvbGRlciAvIGZpbGUgfCBFbnRyaSB8XG58LS0tfC0tOnxcbiR7cm93c31cblxuLSBbeF0gdHJlZS50eHQgZGlidWF0IGRpIEdpdEh1YiBBY3Rpb25zXG5g"
+          SCAN_JS_B64="${SCAN_JS_B64}OwogIHdyaXRlUmVwb3J0KG1kKTsKfQoKZnVuY3Rpb24gcnVuRmluZCgpIHsKICBjb25zdCBhbGwgPSB3YWxrKFJPT1QsICIiKTsKICBjb25zdCBxID0gcXVlcnkudG9Mb3dlckNhc2UoKTsKICBpZiAoIXEpIHsgd3JpdGVSZXBvcnQoIiMjIENhcmkgVGVrc1xuXG5L"
+          SCAN_JS_B64="${SCAN_JS_B64}YXRhIGt1bmNpIGtvc29uZy4iKTsgcmV0dXJuOyB9CiAgbGV0IHNjYW5uZWQgPSAwLCBza2lwcGVkID0gMCwgdG90YWxIaXRzID0gMDsKICBjb25zdCBoaXRzID0gW107CiAgZm9yIChjb25zdCB4IG9mIGFsbCkgewogICAgaWYgKHguZGlyKSBjb250aW51ZTsKICAg"
+          SCAN_JS_B64="${SCAN_JS_B64}IGlmICghVEVYVF9FWFQudGVzdCh4LnJlbCkgfHwgeC5zaXplID4gMiAqIDEwMjQgKiAxMDI0KSB7IHNraXBwZWQrKzsgY29udGludWU7IH0KICAgIHNjYW5uZWQrKzsKICAgIGxldCB0eHQ7IHRyeSB7IHR4dCA9IGZzLnJlYWRGaWxlU3luYyh4LmZ1bGwsICJ1dGY4"
+          SCAN_JS_B64="${SCAN_JS_B64}Iik7IH0gY2F0Y2ggKF8pIHsgY29udGludWU7IH0KICAgIGlmICh0eHQuaW5kZXhPZigiXHUwMDAwIikgPj0gMCkgY29udGludWU7CiAgICBjb25zdCBsaW5lcyA9IHR4dC5zcGxpdCgiXG4iKTsKICAgIGZvciAobGV0IGkgPSAwOyBpIDwgbGluZXMubGVuZ3RoOyBp"
+          SCAN_JS_B64="${SCAN_JS_B64}KyspIHsKICAgICAgaWYgKGxpbmVzW2ldLnRvTG93ZXJDYXNlKCkuaW5jbHVkZXMocSkpIHsgdG90YWxIaXRzKys7IGlmIChoaXRzLmxlbmd0aCA8IDQwKSBoaXRzLnB1c2goeyBmOiB4LnJlbCwgbG46IGkgKyAxLCB0OiBsaW5lc1tpXS50cmltKCkgfSk7IH0KICAg"
+          SCAN_JS_B64="${SCAN_JS_B64}IH0KICB9CiAgY29uc3Qgcm93cyA9IGhpdHMubWFwKChoKSA9PiBgfCAke2NlbGwoaC5mKX0gfCAke2gubG59IHwgXGAke2NlbGwoaC50KS5yZXBsYWNlKC9gL2csICInIikuc2xpY2UoMCwgODApfVxgIHxgKS5qb2luKCJcbiIpIHx8ICJ8IC0gfCAtIHwgdGlkYWsg"
+          SCAN_JS_B64="${SCAN_JS_B64}ZGl0ZW11a2FuIHwiOwogIGNvbnN0IG1kID0gYCMjIENhcmkgVGVrc1xuXG58IEluZm8gfCBOaWxhaSB8XG58LS0tfC0tLXxcbnwgS2F0YSBrdW5jaSB8IFxgJHtjZWxsKHF1ZXJ5KS5yZXBsYWNlKC9gL2csICInIil9XGAgfFxufCBGaWxlIGRpcGVyaWtzYSB8ICR7"
+          SCAN_JS_B64="${SCAN_JS_B64}c2Nhbm5lZH0gfFxufCBEaWxld2F0aSAoYmluZXIvYmVzYXIpIHwgJHtza2lwcGVkfSB8XG58IFRvdGFsIGNvY29rIHwgJHt0b3RhbEhpdHN9IHxcblxuIyMjIEhhc2lsJHt0b3RhbEhpdHMgPiBoaXRzLmxlbmd0aCA/IGAgKCR7aGl0cy5sZW5ndGh9IHBlcnRhbWEp"
+          SCAN_JS_B64="${SCAN_JS_B64}YCA6ICIifVxuXG58IEZpbGUgfCBCYXJpcyB8IElzaSB8XG58LS0tfC0tOnwtLS18XG4ke3Jvd3N9XG5cbi0gWyR7dG90YWxIaXRzID8gIngiIDogIiAifV0gQWRhIGhhc2lsXG5gOwogIHdyaXRlUmVwb3J0KG1kKTsKfQoKZnVuY3Rpb24gcnVuU2VjcmV0cygpIHsK"
+          SCAN_JS_B64="${SCAN_JS_B64}ICBjb25zdCBhbGwgPSB3YWxrKFJPT1QsICIiKTsKICBjb25zdCBmaWxlSGl0cyA9IGFsbC5maWx0ZXIoKHgpID0+ICF4LmRpciAmJiBTRUNSRVRfRklMRVMudGVzdCh4LnJlbCkpOwogIGNvbnN0IGZvdW5kID0gW107CiAgZm9yIChjb25zdCB4IG9mIGFsbCkgewog"
+          SCAN_JS_B64="${SCAN_JS_B64}ICAgaWYgKHguZGlyIHx8ICFURVhUX0VYVC50ZXN0KHgucmVsKSB8fCB4LnNpemUgPiAyICogMTAyNCAqIDEwMjQpIGNvbnRpbnVlOwogICAgbGV0IHR4dDsgdHJ5IHsgdHh0ID0gZnMucmVhZEZpbGVTeW5jKHguZnVsbCwgInV0ZjgiKTsgfSBjYXRjaCAoXykgeyBj"
+          SCAN_JS_B64="${SCAN_JS_B64}b250aW51ZTsgfQogICAgY29uc3QgbGluZXMgPSB0eHQuc3BsaXQoIlxuIik7CiAgICBmb3IgKGxldCBpID0gMDsgaSA8IGxpbmVzLmxlbmd0aCAmJiBmb3VuZC5sZW5ndGggPCA2MDsgaSsrKSB7CiAgICAgIGZvciAoY29uc3QgW2xhYmVsLCByZV0gb2YgU0VDUkVU"
+          SCAN_JS_B64="${SCAN_JS_B64}X1BBVFRFUk5TKSB7CiAgICAgICAgY29uc3QgbSA9IHJlLmV4ZWMobGluZXNbaV0pOwogICAgICAgIGlmIChtKSB7IGNvbnN0IHYgPSBtWzBdOyBmb3VuZC5wdXNoKHsgZjogeC5yZWwsIGxuOiBpICsgMSwgbGFiZWwsIG1hc2s6IHYuc2xpY2UoMCwgNCkgKyAiLi4u"
+          SCAN_JS_B64="${SCAN_JS_B64}IiArIHYuc2xpY2UoLTMpIH0pOyBicmVhazsgfQogICAgICB9CiAgICB9CiAgfQogIGNvbnN0IHJvd3MgPSBmb3VuZC5tYXAoKGgpID0+IGB8ICR7Y2VsbChoLmYpfSB8ICR7aC5sbn0gfCAke2gubGFiZWx9IHwgXGAke2gubWFzay5yZXBsYWNlKC9gL2csICInIil9"
+          SCAN_JS_B64="${SCAN_JS_B64}XGAgfGApLmpvaW4oIlxuIikgfHwgInwgLSB8IC0gfCB0aWRhayBhZGEgfCAtIHwiOwogIGNvbnN0IGZyb3dzID0gZmlsZUhpdHMuc2xpY2UoMCwgMjApLm1hcCgoeCkgPT4gYHwgJHtjZWxsKHgucmVsKX0gfCAke2tiKHguc2l6ZSl9IHxgKS5qb2luKCJcbiIpIHx8"
+          SCAN_JS_B64="${SCAN_JS_B64}ICJ8ICh0aWRhayBhZGEpIHwgLSB8IjsKICBjb25zdCBtZCA9IGAjIyBTY2FuIFJhaGFzaWFcblxufCBJbmZvIHwgTmlsYWkgfFxufC0tLXwtLS18XG58IFRlbXVhbiBkaSBrb2RlIHwgJHtmb3VuZC5sZW5ndGh9IHxcbnwgRmlsZSBzZW5zaXRpZiB8ICR7ZmlsZUhp"
+          SCAN_JS_B64="${SCAN_JS_B64}dHMubGVuZ3RofSB8XG5cbiMjIyBLdW5jaSAvIHRva2VuIGRpIGRhbGFtIGZpbGVcblxufCBGaWxlIHwgQmFyaXMgfCBKZW5pcyB8IEN1cGxpa2FuIChkaXNhbWFya2FuKSB8XG58LS0tfC0tOnwtLS18LS0tfFxuJHtyb3dzfVxuXG4jIyMgRmlsZSBzZW5zaXRpZlxu"
+          SCAN_JS_B64="${SCAN_JS_B64}XG58IEZpbGUgfCBVa3VyYW4gfFxufC0tLXwtLTp8XG4ke2Zyb3dzfVxuXG4tIFske2ZvdW5kLmxlbmd0aCA/ICIgIiA6ICJ4In1dIFRpZGFrIGFkYSBrdW5jaS90b2tlbiB0ZXJidWthXG4tIFske2ZpbGVIaXRzLmxlbmd0aCA/ICIgIiA6ICJ4In1dIFRpZGFrIGFk"
+          SCAN_JS_B64="${SCAN_JS_B64}YSBrZXlzdG9yZS8uZW52IHRlcmJhd2Fcbi0gW3hdIERpcHJvc2VzIGRpIEdpdEh1YiBBY3Rpb25zLCBpc2kga3VuY2kgdGlkYWsgZGl0YW1waWxrYW4gcGVudWhcbmA7CiAgd3JpdGVSZXBvcnQobWQpOwp9Cgpmcy5ta2RpclN5bmMoT1VULCB7IHJlY3Vyc2l2ZTog"
+          SCAN_JS_B64="${SCAN_JS_B64}dHJ1ZSB9KTsKaWYgKHRvb2wgPT09ICJjbGVhbiIpIHJ1bkNsZWFuKCk7CmVsc2UgaWYgKHRvb2wgPT09ICJ0cmVlIikgcnVuVHJlZSgpOwplbHNlIGlmICh0b29sID09PSAiZmluZCIpIHJ1bkZpbmQoKTsKZWxzZSBpZiAodG9vbCA9PT0gInNlY3JldHMiKSBydW5T"
+          SCAN_JS_B64="${SCAN_JS_B64}ZWNyZXRzKCk7CmVsc2UgcnVuQW5hbHl6ZSgpOwpjb25zb2xlLmxvZygic2NhbiBzZWxlc2FpOiIsIHRvb2wpOwo="
+          echo "$SCAN_JS_B64" | base64 -d > scan.js
+          node --check scan.js
           node scan.js
           ls -la scan_out
 
