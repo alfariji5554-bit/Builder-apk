@@ -488,10 +488,26 @@ jobs:
       - name: Attach APK to release
         continue-on-error: true
         env:
-          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          GH_TOKEN_SECRET: ${{ secrets.GH_TOKEN }}
+          GH_TOKEN_AUTO: ${{ github.token }}
         run: |
+          set +e
           TAG="${{ github.event.inputs.tag }}"
-          gh release upload "$TAG" "apk_out/app.apk" --repo "${{ github.repository }}" --clobber || echo "release upload skip"
+          TOKEN="${GH_TOKEN_SECRET:-}"
+          if [ -z "$TOKEN" ]; then TOKEN="${GH_TOKEN_AUTO:-}"; fi
+          if [ -z "$TOKEN" ]; then
+            echo "Tidak ada token untuk gh — skip attach release (bot fallback artifact)"
+            exit 0
+          fi
+          export GH_TOKEN="$TOKEN"
+          echo "Attach APK to release tag=$TAG"
+          # Pastikan release ada (buat kalau belum)
+          gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1 ||             gh release create "$TAG" --repo "${{ github.repository }}" --title "$TAG" --notes "Build APK" || true
+          if gh release upload "$TAG" "apk_out/app.apk" --repo "${{ github.repository }}" --clobber; then
+            echo "SUKSES: APK terpasang di release $TAG"
+          else
+            echo "release upload gagal — bot akan unduh artifact"
+          fi
 
       - name: Send APK to Telegram
         continue-on-error: true
@@ -512,7 +528,7 @@ jobs:
           echo "APK size: $SIZE bytes"
           CAPTION="BUILD BERHASIL | FAST ${BUILD_TYPE} | ${SIZE} bytes | ${BUILD_TAG}"
           export CAPTION
-          LIMIT=45000000
+          LIMIT=52428800
 
           if [ -z "$TG_CHAT" ]; then
             echo "telegram_chat_id kosong — skip"
