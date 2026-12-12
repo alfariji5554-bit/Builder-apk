@@ -31,15 +31,65 @@ jobs:
         with:
           node-version: "24"
 
+
       - name: Download ZIP project
+        env:
+          ZIP_URL: ${{ github.event.inputs.zip_url }}
+          GH_TOKEN_SECRET: ${{ secrets.GH_TOKEN }}
+          GH_TOKEN_AUTO: ${{ github.token }}
         run: |
-          echo "=== Downloading ZIP ==="
-          curl -L --retry 3 --retry-delay 2 \
-            -H "Authorization: Bearer ${{ secrets.GH_TOKEN }}" \
+          set -e
+          cd "${GITHUB_WORKSPACE}"
+          echo "=== Download ZIP project ==="
+          echo "URL (masked): $(echo "$ZIP_URL" | sed -E 's#[A-Za-z0-9_-]{20,}#***#g')"
+          TOKEN="${GH_TOKEN_SECRET:-}"
+          if [ -z "$TOKEN" ]; then TOKEN="${GH_TOKEN_AUTO:-}"; fi
+          if [ -z "$TOKEN" ]; then
+            echo "ERROR: Tidak ada token GitHub (secrets.GH_TOKEN / github.token)."
+            echo "Untuk repo Builder-apk: Settings → Secrets → Actions → tambah GH_TOKEN (PAT dengan repo scope)."
+            exit 1
+          fi
+          # Hapus sisa lama
+          rm -f project.zip project.zip.part
+          # Download dengan retry + fail on HTTP error
+          HTTP=$(curl -L --fail --retry 5 --retry-delay 3 --retry-all-errors \
+            -H "Authorization: Bearer ${TOKEN}" \
             -H "Accept: application/octet-stream" \
-            "${{ github.event.inputs.zip_url }}" \
-            -o project.zip \
-            -w "\nHTTP %{http_code}\n"
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            -o project.zip.part \
+            -w "%{http_code}" \
+            "$ZIP_URL" || true)
+          echo "HTTP status: ${HTTP}"
+          if [ ! -f project.zip.part ]; then
+            echo "ERROR: File download tidak ada."
+            exit 1
+          fi
+          SIZE=$(wc -c < project.zip.part | tr -d ' ')
+          echo "Downloaded bytes: ${SIZE}"
+          if [ "${SIZE}" -lt 64 ]; then
+            echo "ERROR: File terlalu kecil (${SIZE} byte) — kemungkinan token salah / asset tidak ada."
+            echo "---- isi file (awal) ----"
+            head -c 500 project.zip.part || true
+            echo ""
+            exit 1
+          fi
+          # Cek magic ZIP: PK\\x03\\x04 atau PK\\x05\\x06 (empty) atau PK\\x07\\x08
+          MAGIC=$(head -c 4 project.zip.part | xxd -p)
+          echo "Magic header: ${MAGIC}"
+          case "$MAGIC" in
+            504b0304|504b0506|504b0708) echo "OK: header ZIP valid" ;;
+            *)
+              echo "ERROR: Bukan file ZIP valid (header=${MAGIC})."
+              echo "Sering terjadi jika token tidak bisa akses release asset di repo ini,"
+              echo "atau URL asset mengarah ke HTML/JSON error."
+              echo "---- 300 byte pertama ----"
+              head -c 300 project.zip.part | cat -v
+              echo ""
+              file project.zip.part || true
+              exit 1
+              ;;
+          esac
+          mv -f project.zip.part project.zip
           ls -lh project.zip
           file project.zip
 
@@ -47,27 +97,60 @@ jobs:
         run: |
           set -e
           cd "${GITHUB_WORKSPACE}"
-          if ! unzip -t project.zip >/dev/null 2>&1; then
-            echo "ZIP invalid"
+          if [ ! -f project.zip ]; then
+            echo "ERROR: project.zip tidak ditemukan setelah download."
+            exit 1
+          fi
+          SIZE=$(wc -c < project.zip | tr -d ' ')
+          echo "Extract ZIP (${SIZE} bytes)..."
+          # Test integritas
+          if ! unzip -t project.zip >/tmp/unzip_test.log 2>&1; then
+            echo "ERROR: unzip -t gagal — ZIP corrupt / tidak lengkap."
+            echo "---- unzip -t output ----"
+            cat /tmp/unzip_test.log || true
+            echo "---- file info ----"
+            ls -lh project.zip
+            file project.zip
+            head -c 32 project.zip | xxd
             exit 1
           fi
           rm -rf project_raw
-          unzip -q project.zip -d project_raw
-          SUB=$(find project_raw -maxdepth 1 -mindepth 1 -type d | wc -l)
-          FILES=$(find project_raw -maxdepth 1 -mindepth 1 -type f | wc -l)
+          # Extract (fallback python jika unzip aneh)
+          if ! unzip -q project.zip -d project_raw 2>/tmp/unzip_extract.log; then
+            echo "WARN: unzip extract gagal, coba Python zipfile..."
+            cat /tmp/unzip_extract.log || true
+            python3 - <<'PY'
+          import zipfile, sys, os
+          os.makedirs("project_raw", exist_ok=True)
+          with zipfile.ZipFile("project.zip") as z:
+              z.extractall("project_raw")
+          print("python extract OK, files:", len(z.namelist()))
+          PY
+          fi
+          SUB=$(find project_raw -maxdepth 1 -mindepth 1 -type d 2>/dev/null | wc -l)
+          FILES=$(find project_raw -maxdepth 1 -mindepth 1 -type f 2>/dev/null | wc -l)
           if [ "$SUB" -eq 1 ] && [ "$FILES" -eq 0 ]; then
             PROJECT_DIR=$(find project_raw -maxdepth 1 -mindepth 1 -type d | head -n 1)
           else
             PROJECT_DIR="project_raw"
           fi
+          if [ ! -d "$PROJECT_DIR" ]; then
+            echo "ERROR: Folder extract kosong / tidak valid."
+            ls -la project_raw || true
+            exit 1
+          fi
           echo "PROJECT_DIR=${PROJECT_DIR}" >> "$GITHUB_ENV"
           echo "Extracted to: ${PROJECT_DIR}"
-          ls -la project_raw | head -20
-          # Pastikan semua file/folder readable (hindari Permission denied di asset Flutter)
+          ls -la project_raw | head -30
+          # Cek ada pubspec / gradle / CMake?
+          if find "$PROJECT_DIR" -name "pubspec.yaml" -o -name "build.gradle" -o -name "build.gradle.kts" -o -name "CMakeLists.txt" -o -name "AndroidManifest.xml" | head -5; then
+            echo "OK: marker project ditemukan"
+          else
+            echo "WARN: tidak menemukan pubspec/gradle/CMake di root extract — lanjut, detector berikutnya yang putuskan."
+          fi
           chmod -R u+rwX,go+rX project_raw 2>/dev/null || true
           find project_raw -type d -exec chmod 755 {} + 2>/dev/null || true
           find project_raw -type f -exec chmod 644 {} + 2>/dev/null || true
-          # file executable yang perlu tetap executable
           find project_raw -name gradlew -exec chmod 755 {} + 2>/dev/null || true
           find project_raw -name '*.sh' -exec chmod 755 {} + 2>/dev/null || true
 
@@ -160,6 +243,62 @@ jobs:
         with:
           distribution: "temurin"
           java-version: "17"
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Gradle mirrors (anti 429)
+        run: |
+          set -e
+          mkdir -p "$HOME/.gradle"
+          cat > "$HOME/.gradle/init.gradle" <<'EOF'
+          // Mirror repos — kurangi 429 Too Many Requests dari Maven Central / plugins.gradle.org
+          def mirrors = {
+            maven { url 'https://maven.aliyun.com/repository/google' }
+            maven { url 'https://maven.aliyun.com/repository/central' }
+            maven { url 'https://maven.aliyun.com/repository/public' }
+            maven { url 'https://maven.aliyun.com/repository/gradle-plugin' }
+            maven { url 'https://repo1.maven.org/maven2' }
+            google()
+            mavenCentral()
+            gradlePluginPortal()
+          }
+          settingsEvaluated { settings ->
+            try {
+              settings.pluginManagement.repositories mirrors
+            } catch (Throwable ignored) {}
+            try {
+              settings.dependencyResolutionManagement.repositories mirrors
+            } catch (Throwable ignored) {}
+          }
+          allprojects {
+            buildscript {
+              repositories mirrors
+            }
+            repositories mirrors
+          }
+          EOF
+          # Timeout lebih longgar saat rate-limit
+          mkdir -p "$HOME/.gradle"
+          cat >> "$HOME/.gradle/gradle.properties" <<'EOF'
+          org.gradle.daemon=false
+          org.gradle.parallel=true
+          org.gradle.caching=true
+          org.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8
+          systemProp.org.gradle.internal.http.connectionTimeout=180000
+          systemProp.org.gradle.internal.http.socketTimeout=180000
+          systemProp.org.gradle.internal.repository.max.retries=5
+          systemProp.org.gradle.internal.repository.max.backoff.ms=5000
+          EOF
+          echo "Gradle init.gradle + mirrors OK"
+          cat "$HOME/.gradle/init.gradle" | head -20
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
@@ -329,10 +468,27 @@ jobs:
                 [ -n "${ANDROID_NDK_ROOT:-}" ] && echo "ndk.dir=$ANDROID_NDK_ROOT"
               } > local.properties
             fi
-            if [ "$BUILD_TYPE" = "debug" ]; then
-              ./gradlew assembleDebug --stacktrace --no-daemon --no-configuration-cache -Dkotlin.compiler.execution.strategy=in-process
-            else
-              ./gradlew assembleRelease --stacktrace --no-daemon --no-configuration-cache -Dkotlin.compiler.execution.strategy=in-process
+            run_gradle() {
+              if [ "$BUILD_TYPE" = "debug" ]; then
+                ./gradlew assembleDebug --stacktrace --no-daemon --no-configuration-cache -Dkotlin.compiler.execution.strategy=in-process "$@"
+              else
+                ./gradlew assembleRelease --stacktrace --no-daemon --no-configuration-cache -Dkotlin.compiler.execution.strategy=in-process "$@"
+              fi
+            }
+            # Retry 2x saat 429 / network dependency
+            OK=0
+            for ATTEMPT in 1 2 3; do
+              echo "Gradle attempt $ATTEMPT ..."
+              if run_gradle; then
+                OK=1
+                break
+              fi
+              echo "Gradle gagal attempt $ATTEMPT — tunggu lalu retry (anti 429)"
+              sleep $((ATTEMPT * 15))
+            done
+            if [ "$OK" != "1" ]; then
+              echo "Gradle gagal setelah 3 attempt"
+              return 1
             fi
             cd "$ORIG"
           }
