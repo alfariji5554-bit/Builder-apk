@@ -283,6 +283,62 @@ jobs:
           distribution: "temurin"
           java-version: "17"
 
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Gradle mirrors (anti 429)
+        run: |
+          set -e
+          mkdir -p "$HOME/.gradle"
+          cat > "$HOME/.gradle/init.gradle" <<'EOF'
+          // Mirror repos — kurangi 429 Too Many Requests dari Maven Central / plugins.gradle.org
+          def mirrors = {
+            maven { url 'https://maven.aliyun.com/repository/google' }
+            maven { url 'https://maven.aliyun.com/repository/central' }
+            maven { url 'https://maven.aliyun.com/repository/public' }
+            maven { url 'https://maven.aliyun.com/repository/gradle-plugin' }
+            maven { url 'https://repo1.maven.org/maven2' }
+            google()
+            mavenCentral()
+            gradlePluginPortal()
+          }
+          settingsEvaluated { settings ->
+            try {
+              settings.pluginManagement.repositories mirrors
+            } catch (Throwable ignored) {}
+            try {
+              settings.dependencyResolutionManagement.repositories mirrors
+            } catch (Throwable ignored) {}
+          }
+          allprojects {
+            buildscript {
+              repositories mirrors
+            }
+            repositories mirrors
+          }
+          EOF
+          # Timeout lebih longgar saat rate-limit
+          mkdir -p "$HOME/.gradle"
+          cat >> "$HOME/.gradle/gradle.properties" <<'EOF'
+          org.gradle.daemon=false
+          org.gradle.parallel=true
+          org.gradle.caching=true
+          org.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8
+          systemProp.org.gradle.internal.http.connectionTimeout=180000
+          systemProp.org.gradle.internal.http.socketTimeout=180000
+          systemProp.org.gradle.internal.repository.max.retries=5
+          systemProp.org.gradle.internal.repository.max.backoff.ms=5000
+          EOF
+          echo "Gradle init.gradle + mirrors OK"
+          cat "$HOME/.gradle/init.gradle" | head -20
+
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
         continue-on-error: true
@@ -432,19 +488,46 @@ jobs:
                 [ -n "${ANDROID_NDK_ROOT:-}" ] && echo "ndk.dir=$ANDROID_NDK_ROOT"
               } > local.properties
             fi
-            if [ "$BUILD_TYPE" = "debug" ]; then
-              ./gradlew assembleDebug --stacktrace --no-daemon --no-configuration-cache -Dkotlin.compiler.execution.strategy=in-process
-            else
-              ./gradlew assembleRelease --stacktrace --no-daemon --no-configuration-cache -Dkotlin.compiler.execution.strategy=in-process
+            run_gradle() {
+              if [ "$BUILD_TYPE" = "debug" ]; then
+                ./gradlew assembleDebug --stacktrace --no-daemon --no-configuration-cache -Dkotlin.compiler.execution.strategy=in-process "$@"
+              else
+                ./gradlew assembleRelease --stacktrace --no-daemon --no-configuration-cache -Dkotlin.compiler.execution.strategy=in-process "$@"
+              fi
+            }
+            # Retry 2x saat 429 / network dependency
+            OK=0
+            for ATTEMPT in 1 2 3; do
+              echo "Gradle attempt $ATTEMPT ..."
+              if run_gradle; then
+                OK=1
+                break
+              fi
+              echo "Gradle gagal attempt $ATTEMPT — tunggu lalu retry (anti 429)"
+              sleep $((ATTEMPT * 15))
+            done
+            if [ "$OK" != "1" ]; then
+              echo "Gradle gagal setelah 3 attempt"
+              return 1
             fi
             cd "$ORIG"
           }
 
           if [ "$TYPE" = "flutter" ]; then
-            if [ "${{ env.HAS_CPP }}" = "1" ]; then
-              flutter build apk --$BUILD_TYPE
-            else
-              flutter build apk --$BUILD_TYPE --target-platform android-arm,android-arm64
+            FOK=0
+            for ATTEMPT in 1 2 3; do
+              echo "Flutter build attempt $ATTEMPT ..."
+              if [ "${{ env.HAS_CPP }}" = "1" ]; then
+                if flutter build apk --$BUILD_TYPE; then FOK=1; break; fi
+              else
+                if flutter build apk --$BUILD_TYPE --target-platform android-arm,android-arm64; then FOK=1; break; fi
+              fi
+              echo "Flutter build gagal attempt $ATTEMPT — retry (anti Maven 429)"
+              sleep $((ATTEMPT * 15))
+            done
+            if [ "$FOK" != "1" ]; then
+              echo "Flutter build gagal setelah 3 attempt"
+              exit 1
             fi
           elif [ "$TYPE" = "react-native" ]; then
             if [ -d android ]; then build_gradle android; else build_gradle .; fi
