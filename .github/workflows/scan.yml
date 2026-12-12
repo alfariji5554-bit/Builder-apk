@@ -1,0 +1,263 @@
+name: Scan Project (Premium Zip Toolkit)
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_url:
+        description: "URL download ZIP project (release asset GitHub)"
+        required: true
+      tool:
+        description: "analyze / clean / tree / find / secrets"
+        required: true
+        default: "analyze"
+      query:
+        description: "Kata yang dicari (khusus tool=find)"
+        required: false
+        default: ""
+      tag:
+        description: "Tag identifier"
+        required: true
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Download ZIP project
+        run: |
+          set -e
+          cd "${GITHUB_WORKSPACE}"
+          curl -L --retry 3 --retry-delay 2 \
+            -H "Authorization: Bearer ${{ secrets.GH_TOKEN }}" \
+            -H "Accept: application/octet-stream" \
+            "${{ github.event.inputs.zip_url }}" \
+            -o project.zip
+          ls -lh project.zip
+
+      - name: Extract ZIP
+        run: |
+          set -e
+          cd "${GITHUB_WORKSPACE}"
+          if ! unzip -t project.zip >/dev/null 2>&1; then
+            echo "ZIP tidak valid"
+            exit 1
+          fi
+          rm -rf project_src
+          unzip -q project.zip -d project_src
+          chmod -R u+rwX,go+rX project_src 2>/dev/null || true
+
+      - name: Run scan tool
+        env:
+          SCAN_TOOL: ${{ github.event.inputs.tool }}
+          SCAN_QUERY: ${{ github.event.inputs.query }}
+        run: |
+          set -e
+          cd "${GITHUB_WORKSPACE}"
+          mkdir -p scan_out
+          cat > scan.js <<'NODE_EOF'
+"use strict";
+const fs = require("fs");
+const path = require("path");
+const { execSync } = require("child_process");
+
+const ROOT = path.join(process.cwd(), "project_src");
+const OUT = path.join(process.cwd(), "scan_out");
+const tool = process.env.SCAN_TOOL || "analyze";
+const query = (process.env.SCAN_QUERY || "").trim();
+
+const JUNK = [
+  /(^|\/)node_modules(\/|$)/, /(^|\/)\.git(\/|$)/, /(^|\/)\.dart_tool(\/|$)/, /(^|\/)build(\/|$)/,
+  /(^|\/)\.gradle(\/|$)/, /(^|\/)\.idea(\/|$)/, /(^|\/)\.vscode(\/|$)/, /(^|\/)Pods(\/|$)/,
+  /(^|\/)DerivedData(\/|$)/, /(^|\/)__MACOSX(\/|$)/, /(^|\/)\.cache(\/|$)/, /(^|\/)__pycache__(\/|$)/,
+  /(^|\/)\.DS_Store$/, /(^|\/)Thumbs\.db$/, /\.log$/i, /\.class$/i, /\.pyc$/i,
+];
+const TEXT_EXT = /\.(js|mjs|cjs|ts|tsx|jsx|json|dart|yaml|yml|xml|html?|css|scss|md|txt|java|kt|kts|gradle|properties|py|php|rb|go|rs|c|h|cpp|sh|env|toml|ini|cfg|conf|sql|swift|plist|gitignore|lock)$/i;
+const SECRET_PATTERNS = [
+  ["Google API key", /AIza[0-9A-Za-z_\-]{35}/],
+  ["AWS access key", /AKIA[0-9A-Z]{16}/],
+  ["GitHub token", /gh[pousr]_[A-Za-z0-9]{30,}/],
+  ["Telegram bot token", /\b\d{8,10}:[A-Za-z0-9_-]{35}\b/],
+  ["OpenAI/sk key", /\bsk-[A-Za-z0-9_\-]{20,}/],
+  ["Private key", /-----BEGIN (?:RSA |EC |OPENSSH |)PRIVATE KEY-----/],
+  ["Slack token", /xox[baprs]-[A-Za-z0-9-]{10,}/],
+  ["Password/secret literal", /(?:password|passwd|secret|api[_-]?key|token)\s*[:=]\s*["'][^"'\s]{8,}["']/i],
+];
+const SECRET_FILES = /(\.jks|\.keystore|\.p12|\.pfx|\.pem|(^|\/)key\.properties|(^|\/)\.env(\.\w+)?|google-services\.json|GoogleService-Info\.plist|(^|\/)id_rsa)$/i;
+
+const mb = (b) => (b / 1024 / 1024).toFixed(2) + " MB";
+const kb = (b) => (b >= 1048576 ? mb(b) : (b / 1024).toFixed(1) + " KB");
+const cell = (s) => String(s).replace(/\|/g, "\\|").replace(/\n/g, " ").slice(0, 120);
+
+function walk(dir, base) {
+  const out = [];
+  for (const name of fs.readdirSync(dir)) {
+    const full = path.join(dir, name);
+    const rel = base ? base + "/" + name : name;
+    let st; try { st = fs.lstatSync(full); } catch (_) { continue; }
+    if (st.isSymbolicLink()) continue;
+    if (st.isDirectory()) { out.push({ rel, dir: true, size: 0 }); out.push(...walk(full, rel)); }
+    else out.push({ rel, dir: false, size: st.size, full });
+  }
+  return out;
+}
+
+function detectStack(names) {
+  const has = (re) => names.some((n) => re.test(n));
+  const st = [];
+  if (has(/(^|\/)pubspec\.yaml$/)) st.push("Flutter/Dart");
+  if (has(/(^|\/)package\.json$/)) st.push("Node.js");
+  if (has(/(^|\/)requirements\.txt$|(^|\/)pyproject\.toml$/)) st.push("Python");
+  if (has(/(^|\/)build\.gradle(\.kts)?$/) && !has(/pubspec\.yaml$/)) st.push("Android/Gradle");
+  if (has(/(^|\/)composer\.json$/)) st.push("PHP");
+  if (has(/(^|\/)go\.mod$/)) st.push("Go");
+  if (has(/(^|\/)Cargo\.toml$/)) st.push("Rust");
+  if (has(/(^|\/)index\.html$/)) st.push("Web statis");
+  return st.length ? st.join(", ") : "Tidak terdeteksi";
+}
+
+function writeReport(md) { fs.writeFileSync(path.join(OUT, "report.md"), md); }
+
+function runAnalyze() {
+  const all = walk(ROOT, "");
+  const files = all.filter((x) => !x.dir);
+  const total = files.reduce((a, f) => a + f.size, 0);
+  const ext = {};
+  for (const f of files) { const m = /\.([A-Za-z0-9]+)$/.exec(f.rel); const k = m ? "." + m[1].toLowerCase() : "(tanpa ekstensi)"; ext[k] = ext[k] || { n: 0, b: 0 }; ext[k].n++; ext[k].b += f.size; }
+  const topExt = Object.entries(ext).sort((a, b) => b[1].b - a[1].b).slice(0, 8);
+  const big = [...files].sort((a, b) => b.size - a.size).slice(0, 8);
+  const junk = files.filter((f) => JUNK.some((r) => r.test(f.rel)));
+  const junkB = junk.reduce((a, f) => a + f.size, 0);
+  const sec = files.filter((f) => SECRET_FILES.test(f.rel));
+  let md = `## Analisis Project\n\n| Info | Nilai |\n|---|---|\n| Stack | ${detectStack(files.map((f) => f.rel))} |\n| Jumlah file | ${files.length} |\n| Ukuran isi | ${mb(total)} |\n| Sampah (bisa dibuang) | ${junk.length} file - ${mb(junkB)} |\n\n`;
+  md += `### Ekstensi terbesar\n\n| Ekstensi | File | Ukuran |\n|---|--:|--:|\n${topExt.map(([k, v]) => `| ${k} | ${v.n} | ${kb(v.b)} |`).join("\n")}\n\n`;
+  md += `### File terbesar\n\n| File | Ukuran |\n|---|--:|\n${big.map((f) => `| ${cell(f.rel)} | ${kb(f.size)} |`).join("\n")}\n\n`;
+  md += `### Pemeriksaan\n\n- [${junk.length ? " " : "x"}] Bebas file sampah${junk.length ? ` (${junk.length} file)` : ""}\n- [${sec.length ? " " : "x"}] Tidak ada file rahasia${sec.length ? ` (${sec.length} file)` : ""}\n- [x] Diproses di GitHub Actions (bukan server bot)\n`;
+  writeReport(md);
+}
+
+function runClean() {
+  const all = walk(ROOT, "");
+  const cleanDir = path.join(process.cwd(), "project_clean");
+  fs.mkdirSync(cleanDir, { recursive: true });
+  let kept = 0, removed = 0, remB = 0, keepB = 0;
+  const removedBy = {};
+  for (const x of all) {
+    if (x.dir) continue;
+    const rule = JUNK.find((r) => r.test(x.rel));
+    if (rule) { removed++; remB += x.size; const k = (x.rel.match(/(node_modules|\.git|\.dart_tool|build|\.gradle|\.idea|\.vscode|Pods|DerivedData|__MACOSX|\.cache|__pycache__)(\/|$)/) || [null, "lainnya"])[1]; removedBy[k] = (removedBy[k] || 0) + 1; continue; }
+    const dest = path.join(cleanDir, x.rel);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.copyFileSync(x.full, dest);
+    kept++; keepB += x.size;
+  }
+  execSync(`cd ${JSON.stringify(cleanDir)} && zip -qr ${JSON.stringify(path.join(OUT, "output.zip"))} .`, { shell: "/bin/bash" });
+  const outSize = fs.statSync(path.join(OUT, "output.zip")).size;
+  const total = remB + keepB;
+  const rows = Object.entries(removedBy).sort((a, b) => b[1] - a[1]).map(([k, n]) => `| ${cell(k)} | ${n} |`).join("\n") || "| (tidak ada) | 0 |";
+  const md = `## Bersihkan ZIP\n\n| Info | Nilai |\n|---|---|\n| File dipertahankan | ${kept} (${kb(keepB)}) |\n| File dibuang | ${removed} (${kb(remB)}) |\n| ZIP baru | ${kb(outSize)} |\n| Hemat isi | ${total ? Math.round((remB / total) * 100) : 0}% |\n\n### Yang dibuang\n\n| Asal | File |\n|---|--:|\n${rows}\n\n- [x] ZIP bersih dibuat di GitHub Actions\n- [${removed ? "x" : " "}] Ada sampah yang dibuang\n`;
+  writeReport(md);
+}
+
+function runTree() {
+  const all = walk(ROOT, "").sort((a, b) => a.rel.localeCompare(b.rel));
+  const files = all.filter((x) => !x.dir);
+  const total = files.reduce((a, f) => a + f.size, 0);
+  const lines = [`# project · ${files.length} file - ${mb(total)}`, ""];
+  for (const x of all) {
+    const depth = x.rel.split("/").length - 1;
+    lines.push("  ".repeat(depth) + (x.dir ? "[D] " : "- ") + x.rel.split("/").pop() + (x.dir ? "/" : `  (${kb(x.size)})`));
+  }
+  fs.mkdirSync(OUT, { recursive: true });
+  fs.writeFileSync(path.join(OUT, "tree.txt"), lines.join("\n"));
+  const top = {};
+  for (const n of all.map((x) => x.rel)) { const t = n.split("/")[0]; top[t] = (top[t] || 0) + 1; }
+  const rows = Object.entries(top).sort((a, b) => b[1] - a[1]).slice(0, 12).map(([k, n]) => `| ${cell(k)} | ${n} |`).join("\n");
+  const md = `## Daftar File\n\n| Info | Nilai |\n|---|---|\n| Total entri | ${all.length} |\n| Ukuran isi | ${mb(total)} |\n\n### Isi teratas\n\n| Folder / file | Entri |\n|---|--:|\n${rows}\n\n- [x] tree.txt dibuat di GitHub Actions\n`;
+  writeReport(md);
+}
+
+function runFind() {
+  const all = walk(ROOT, "");
+  const q = query.toLowerCase();
+  if (!q) { writeReport("## Cari Teks\n\nKata kunci kosong."); return; }
+  let scanned = 0, skipped = 0, totalHits = 0;
+  const hits = [];
+  for (const x of all) {
+    if (x.dir) continue;
+    if (!TEXT_EXT.test(x.rel) || x.size > 2 * 1024 * 1024) { skipped++; continue; }
+    scanned++;
+    let txt; try { txt = fs.readFileSync(x.full, "utf8"); } catch (_) { continue; }
+    if (txt.indexOf("\u0000") >= 0) continue;
+    const lines = txt.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].toLowerCase().includes(q)) { totalHits++; if (hits.length < 40) hits.push({ f: x.rel, ln: i + 1, t: lines[i].trim() }); }
+    }
+  }
+  const rows = hits.map((h) => `| ${cell(h.f)} | ${h.ln} | \`${cell(h.t).replace(/`/g, "'").slice(0, 80)}\` |`).join("\n") || "| - | - | tidak ditemukan |";
+  const md = `## Cari Teks\n\n| Info | Nilai |\n|---|---|\n| Kata kunci | \`${cell(query).replace(/`/g, "'")}\` |\n| File diperiksa | ${scanned} |\n| Dilewati (biner/besar) | ${skipped} |\n| Total cocok | ${totalHits} |\n\n### Hasil${totalHits > hits.length ? ` (${hits.length} pertama)` : ""}\n\n| File | Baris | Isi |\n|---|--:|---|\n${rows}\n\n- [${totalHits ? "x" : " "}] Ada hasil\n`;
+  writeReport(md);
+}
+
+function runSecrets() {
+  const all = walk(ROOT, "");
+  const fileHits = all.filter((x) => !x.dir && SECRET_FILES.test(x.rel));
+  const found = [];
+  for (const x of all) {
+    if (x.dir || !TEXT_EXT.test(x.rel) || x.size > 2 * 1024 * 1024) continue;
+    let txt; try { txt = fs.readFileSync(x.full, "utf8"); } catch (_) { continue; }
+    const lines = txt.split("\n");
+    for (let i = 0; i < lines.length && found.length < 60; i++) {
+      for (const [label, re] of SECRET_PATTERNS) {
+        const m = re.exec(lines[i]);
+        if (m) { const v = m[0]; found.push({ f: x.rel, ln: i + 1, label, mask: v.slice(0, 4) + "..." + v.slice(-3) }); break; }
+      }
+    }
+  }
+  const rows = found.map((h) => `| ${cell(h.f)} | ${h.ln} | ${h.label} | \`${h.mask.replace(/`/g, "'")}\` |`).join("\n") || "| - | - | tidak ada | - |";
+  const frows = fileHits.slice(0, 20).map((x) => `| ${cell(x.rel)} | ${kb(x.size)} |`).join("\n") || "| (tidak ada) | - |";
+  const md = `## Scan Rahasia\n\n| Info | Nilai |\n|---|---|\n| Temuan di kode | ${found.length} |\n| File sensitif | ${fileHits.length} |\n\n### Kunci / token di dalam file\n\n| File | Baris | Jenis | Cuplikan (disamarkan) |\n|---|--:|---|---|\n${rows}\n\n### File sensitif\n\n| File | Ukuran |\n|---|--:|\n${frows}\n\n- [${found.length ? " " : "x"}] Tidak ada kunci/token terbuka\n- [${fileHits.length ? " " : "x"}] Tidak ada keystore/.env terbawa\n- [x] Diproses di GitHub Actions, isi kunci tidak ditampilkan penuh\n`;
+  writeReport(md);
+}
+
+fs.mkdirSync(OUT, { recursive: true });
+if (tool === "clean") runClean();
+else if (tool === "tree") runTree();
+else if (tool === "find") runFind();
+else if (tool === "secrets") runSecrets();
+else runAnalyze();
+console.log("scan selesai:", tool);
+NODE_EOF
+          node scan.js
+          ls -la scan_out
+
+      - name: Upload report
+        uses: actions/upload-artifact@v4
+        with:
+          name: scan-report-${{ github.event.inputs.tag }}
+          path: scan_out/report.md
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload tree.txt
+        if: ${{ github.event.inputs.tool == 'tree' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: scan-tree-${{ github.event.inputs.tag }}
+          path: scan_out/tree.txt
+          retention-days: 1
+          if-no-files-found: ignore
+
+      - name: Upload cleaned ZIP
+        if: ${{ github.event.inputs.tool == 'clean' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: scan-zip-${{ github.event.inputs.tag }}
+          path: scan_out/output.zip
+          retention-days: 1
+          if-no-files-found: ignore
