@@ -14,7 +14,7 @@ on:
         required: true
         default: "release"
       abi:
-        description: "arm32 | arm64 | both"
+        description: "arm32 | arm64 | universal"
         required: false
         default: "arm64"
       telegram_chat_id:
@@ -297,18 +297,6 @@ jobs:
           restore-keys: |
             gradle-${{ runner.os }}-
 
-      - name: Cache Android SDK
-        uses: actions/cache@v4
-        with:
-          path: |
-            /usr/local/lib/android/sdk/platforms
-            /usr/local/lib/android/sdk/build-tools
-            /usr/local/lib/android/sdk/ndk
-            /usr/local/lib/android/sdk/cmake
-          key: android-sdk-${{ runner.os }}-platforms-33-31-bt34
-          restore-keys: |
-            android-sdk-${{ runner.os }}-
-
       - name: Gradle mirrors (anti 429)
         run: |
           set -e
@@ -467,131 +455,31 @@ jobs:
           set -e
           TYPE="${{ env.PROJECT_TYPE }}"
           if [ "$TYPE" = "flutter" ]; then
-            flutter pub get
-          elif [ "$TYPE" = "react-native" ] && [ -f package.json ]; then
-            npm install --legacy-peer-deps || yarn install || true
-          fi
-
-      - name: Fix project file permissions
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          set +e
-          echo "Fixing permissions under $(pwd)"
-          chmod -R u+rwX,go+rX . 2>/dev/null || true
-          find . -type d -exec chmod 755 {} + 2>/dev/null || true
-          find . -type f -exec chmod 644 {} + 2>/dev/null || true
-          find . -name gradlew -exec chmod 755 {} + 2>/dev/null || true
-          find . -name '*.sh' -exec chmod 755 {} + 2>/dev/null || true
-          # assets harus readable
-          if [ -d assets ]; then
-            find assets -type f -exec chmod 644 {} + 2>/dev/null || true
-            find assets -type d -exec chmod 755 {} + 2>/dev/null || true
-            ls -la assets 2>/dev/null | head -20 || true
-            find assets -type f | head -30 || true
-          fi
-          # pastikan build dir writable jika sudah ada
-          chmod -R u+rwX build 2>/dev/null || true
-          chmod -R u+rwX android/app/build 2>/dev/null || true
-          echo "Permissions fixed"
-
-      - name: Build APK (Fast)
-        working-directory: ${{ env.PROJECT_DIR }}
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
-          ANDROID_NDK_ROOT: ${{ env.ANDROID_NDK_ROOT }}
-        run: |
-          set -e
-          set -o pipefail
-          # Pola error jaringan/429 — HANYA error jenis ini yang layak di-retry.
-          # Error lain (kode project salah, config salah, dependency gak ada, dll)
-          # langsung berhenti, TIDAK dipaksa build ulang, biar gak buang waktu lama.
-          NET_ERR_PATTERN='429|[Tt]oo [Mm]any [Rr]equests|[Cc]ould not GET|[Cc]ould not HEAD|[Cc]ould not resolve|[Cc]ould not get resource|[Cc]onnection timed out|[Cc]onnection reset|[Ss]ocket timeout|[Tt]emporary failure in name resolution|[Nn]etwork is unreachable|Read timed out|[Rr]emote host terminated'
-          TYPE="${{ env.PROJECT_TYPE }}"
-          BUILD_TYPE="${{ github.event.inputs.build_type }}"
-          if [ "$BUILD_TYPE" != "debug" ]; then BUILD_TYPE="release"; fi
-          # Percepat Gradle di level project
-          for gp in gradle.properties android/gradle.properties; do
-            mkdir -p "$(dirname "$gp")" 2>/dev/null || true
-            touch "$gp" 2>/dev/null || true
-            grep -q 'org.gradle.parallel' "$gp" 2>/dev/null || echo 'org.gradle.parallel=true' >> "$gp"
-            grep -q 'org.gradle.caching' "$gp" 2>/dev/null || echo 'org.gradle.caching=true' >> "$gp"
-            grep -q 'org.gradle.jvmargs' "$gp" 2>/dev/null || echo 'org.gradle.jvmargs=-Xmx4g -XX:+UseParallelGC' >> "$gp"
-            grep -q 'android.enableR8.fullMode' "$gp" 2>/dev/null || echo 'android.enableR8.fullMode=false' >> "$gp"
-          done
-          # Prefetch common SDK platforms (hindari install di tengah flutter build)
-          if command -v sdkmanager >/dev/null 2>&1; then
-            yes | sdkmanager --licenses >/dev/null 2>&1 || true
-            sdkmanager "platforms;android-34" "platforms;android-33" "platforms;android-31" "build-tools;34.0.0" >/dev/null 2>&1 || true
-          fi
-          echo "FAST primary=$TYPE mode=$BUILD_TYPE NDK=${{ env.NEED_NDK }} CPP=${{ env.HAS_CPP }} KT=${{ env.HAS_KOTLIN }}"
-
-          build_gradle() {
-            local DIR="$1"
-            local ORIG="$PWD"
-            cd "$DIR"
-            if [ ! -f ./gradlew ]; then
-              G=$(find . -maxdepth 4 -name gradlew 2>/dev/null | head -n 1)
-              if [ -n "$G" ]; then
-                cd "$(dirname "$G")"
-              else
-                echo "gradlew tidak ada"
-                cd "$ORIG"
-                return 1
-              fi
-            fi
-            chmod +x ./gradlew
-            if [ -n "${ANDROID_SDK_ROOT:-$ANDROID_HOME}" ]; then
-              SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-              {
-                echo "sdk.dir=$SDK"
-                [ -n "${ANDROID_NDK_HOME:-}" ] && echo "ndk.dir=$ANDROID_NDK_HOME"
-                [ -n "${ANDROID_NDK_ROOT:-}" ] && echo "ndk.dir=$ANDROID_NDK_ROOT"
-              } > local.properties
-            fi
-            run_gradle() {
-              local EXTRA="--build-cache --parallel -Dorg.gradle.parallel=true -Dkotlin.compiler.execution.strategy=in-process"
-              if [ "$BUILD_TYPE" = "debug" ]; then
-                ./gradlew assembleDebug --stacktrace --no-daemon $EXTRA "$@"
-              else
-                ./gradlew assembleRelease --stacktrace --no-daemon $EXTRA "$@"
-              fi
-            }
-            # Retry HANYA kalau errornya memang jaringan/429 — error lain (misal
-            # kode/config project yang salah) langsung berhenti, tidak dipaksa ulang.
-            OK=0
-            for ATTEMPT in 1 2; do
-              echo "Gradle attempt $ATTEMPT ..."
-              LOGF="${RUNNER_TEMP:-/tmp}/gradle_attempt_${ATTEMPT}.log"
-              if run_gradle 2>&1 | tee "$LOGF"; then
-                OK=1
-                break
-              fi
-              if grep -qE "$NET_ERR_PATTERN" "$LOGF"; then
-                echo "Gradle gagal attempt $ATTEMPT — terdeteksi error jaringan/429, tunggu lalu retry"
-                sleep $((ATTEMPT * 15))
-              else
-                echo "Gradle gagal attempt $ATTEMPT — error BUKAN jaringan (kode/config project), stop, tidak retry lagi"
-                break
-              fi
-            done
-            if [ "$OK" != "1" ]; then
-              echo "Gradle gagal"
-              return 1
-            fi
-            cd "$ORIG"
-          }
-
-          if [ "$TYPE" = "flutter" ]; then
-            # ABI dari input workflow: arm32 | arm64 | both (default arm64 = cepat)
+            # ABI: arm32 | arm64 | universal
             ABI_IN="${{ github.event.inputs.abi }}"
             ABI_IN=$(echo "${ABI_IN:-arm64}" | tr 'A-Z' 'a-z' | tr -d ' ')
             case "$ABI_IN" in
-              arm32|armeabi|android-arm) TARGET_PLAT="android-arm"; ABI_LABEL="ARM32" ;;
-              both|all|arm32+arm64|arm,arm64) TARGET_PLAT="android-arm,android-arm64"; ABI_LABEL="ARM32+ARM64" ;;
-              *) TARGET_PLAT="android-arm64"; ABI_LABEL="ARM64" ;;
+              arm32|armeabi|android-arm)
+                TARGET_PLAT="android-arm"
+                ABI_FILTERS="armeabi-v7a"
+                ABI_LABEL="ARM32"
+                ;;
+              both|all|universal|arm32+arm64|arm,arm64)
+                TARGET_PLAT="android-arm,android-arm64"
+                ABI_FILTERS="armeabi-v7a,arm64-v8a,x86_64"
+                ABI_LABEL="UNIVERSAL"
+                ;;
+              *)
+                TARGET_PLAT="android-arm64"
+                ABI_FILTERS="arm64-v8a"
+                ABI_LABEL="ARM64"
+                ;;
             esac
-            echo "ABI=$ABI_LABEL target-platform=$TARGET_PLAT"
+            echo "ABI=$ABI_LABEL target-platform=$TARGET_PLAT filters=$ABI_FILTERS"
             echo "BUILD_ABI=$ABI_LABEL" >> "$GITHUB_ENV"
+            export ABI_FILTERS
+            echo "aW1wb3J0IG9zLCByZSwgcGF0aGxpYgpmaWx0ID0gb3MuZW52aXJvbi5nZXQoIkFCSV9GSUxURVJTIiwgImFybTY0LXY4YSIpCmZzID0gW3guc3RyaXAoKSBmb3IgeCBpbiBmaWx0LnNwbGl0KCIsIikgaWYgeC5zdHJpcCgpXQpnID0gIiwgIi5qb2luKCInIiArIGYgKyAiJyIgZm9yIGYgaW4gZnMpCmsgPSAiLCAiLmpvaW4oJyInICsgZiArICciJyBmb3IgZiBpbiBmcykKcHJpbnQoImFiaUZpbHRlcnM6IiwgZnMpCmZvciBwYXRoIGluIGxpc3QocGF0aGxpYi5QYXRoKCIuIikucmdsb2IoImJ1aWxkLmdyYWRsZSIpKSArIGxpc3QocGF0aGxpYi5QYXRoKCIuIikucmdsb2IoImJ1aWxkLmdyYWRsZS5rdHMiKSk6CiAgICBzID0gc3RyKHBhdGgpLnJlcGxhY2UoIlxcIiwgIi8iKQogICAgaWYgImFuZHJvaWQiIG5vdCBpbiBzOgogICAgICAgIGNvbnRpbnVlCiAgICB0cnk6CiAgICAgICAgdHh0ID0gcGF0aC5yZWFkX3RleHQoZW5jb2Rpbmc9InV0Zi04IiwgZXJyb3JzPSJpZ25vcmUiKQogICAgZXhjZXB0IEV4Y2VwdGlvbjoKICAgICAgICBjb250aW51ZQogICAgbyA9IHR4dAogICAgaWYgcGF0aC5uYW1lLmVuZHN3aXRoKCIua3RzIik6CiAgICAgICAgaWYgImFiaUZpbHRlcnMiIGluIHR4dDoKICAgICAgICAgICAgdHh0ID0gcmUuc3ViKHIiYWJpRmlsdGVyc1xzKlwrPVxzKmxpc3RPZlwoW14pXSpcKSIsICJhYmlGaWx0ZXJzICs9IGxpc3RPZigiICsgayArICIpIiwgdHh0KQogICAgICAgIGVsaWYgcmUuc2VhcmNoKHIiZGVmYXVsdENvbmZpZ1xzKlx7IiwgdHh0KToKICAgICAgICAgICAgdHh0ID0gcmUuc3ViKHIiKGRlZmF1bHRDb25maWdccypceykiLCByIlwxXG4gICAgICAgICAgICBuZGsge1xuICAgICAgICAgICAgICAgIGFiaUZpbHRlcnMgKz0gbGlzdE9mKCIgKyBrICsgciIpXG4gICAgICAgICAgICB9IiwgdHh0LCBjb3VudD0xKQogICAgZWxzZToKICAgICAgICBpZiAiYWJpRmlsdGVycyIgaW4gdHh0OgogICAgICAgICAgICB0eHQgPSByZS5zdWIociJhYmlGaWx0ZXJzXHMrW15cbl0rIiwgImFiaUZpbHRlcnMgIiArIGcsIHR4dCkKICAgICAgICBlbGlmIHJlLnNlYXJjaChyImRlZmF1bHRDb25maWdccypceyIsIHR4dCk6CiAgICAgICAgICAgIHR4dCA9IHJlLnN1YihyIihkZWZhdWx0Q29uZmlnXHMqXHspIiwgciJcMVxuICAgICAgICAgICAgbmRrIHtcbiAgICAgICAgICAgICAgICBhYmlGaWx0ZXJzICIgKyBnICsgciJcbiAgICAgICAgICAgIH0iLCB0eHQsIGNvdW50PTEpCiAgICBpZiB0eHQgIT0gbzoKICAgICAgICBwYXRoLndyaXRlX3RleHQodHh0LCBlbmNvZGluZz0idXRmLTgiKQogICAgICAgIHByaW50KCJwYXRjaGVkIiwgcGF0aCkK" | base64 -d > /tmp/inject_abi.py
+            python3 /tmp/inject_abi.py || true
             FOK=0
             for ATTEMPT in 1 2; do
               echo "Flutter FAST build attempt $ATTEMPT ($ABI_LABEL) ..."
