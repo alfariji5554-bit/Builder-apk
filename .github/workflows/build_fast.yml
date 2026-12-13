@@ -13,6 +13,10 @@ on:
         description: "debug / release"
         required: true
         default: "release"
+      abi:
+        description: "arm32 | arm64 | both"
+        required: false
+        default: "arm64"
       telegram_chat_id:
         description: "Telegram chat id penerima APK"
         required: false
@@ -293,6 +297,18 @@ jobs:
           restore-keys: |
             gradle-${{ runner.os }}-
 
+      - name: Cache Android SDK
+        uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/lib/android/sdk/platforms
+            /usr/local/lib/android/sdk/build-tools
+            /usr/local/lib/android/sdk/ndk
+            /usr/local/lib/android/sdk/cmake
+          key: android-sdk-${{ runner.os }}-platforms-33-31-bt34
+          restore-keys: |
+            android-sdk-${{ runner.os }}-
+
       - name: Gradle mirrors (anti 429)
         run: |
           set -e
@@ -351,11 +367,15 @@ jobs:
           org.gradle.daemon=false
           org.gradle.parallel=true
           org.gradle.caching=true
-          org.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8
+          org.gradle.configureondemand=true
+          org.gradle.workers.max=4
+          org.gradle.jvmargs=-Xmx4g -XX:+UseParallelGC -Dfile.encoding=UTF-8
           systemProp.org.gradle.internal.http.connectionTimeout=60000
           systemProp.org.gradle.internal.http.socketTimeout=60000
-          systemProp.org.gradle.internal.repository.max.retries=2
-          systemProp.org.gradle.internal.repository.max.backoff.ms=1000
+          systemProp.org.gradle.internal.repository.max.retries=3
+          systemProp.org.gradle.internal.repository.max.backoff.ms=2000
+          android.useAndroidX=true
+          android.enableJetifier=true
           EOF
           echo "Gradle init.gradle + mirrors OK"
           cat "$HOME/.gradle/init.gradle" | head -20
@@ -489,6 +509,20 @@ jobs:
           TYPE="${{ env.PROJECT_TYPE }}"
           BUILD_TYPE="${{ github.event.inputs.build_type }}"
           if [ "$BUILD_TYPE" != "debug" ]; then BUILD_TYPE="release"; fi
+          # Percepat Gradle di level project
+          for gp in gradle.properties android/gradle.properties; do
+            mkdir -p "$(dirname "$gp")" 2>/dev/null || true
+            touch "$gp" 2>/dev/null || true
+            grep -q 'org.gradle.parallel' "$gp" 2>/dev/null || echo 'org.gradle.parallel=true' >> "$gp"
+            grep -q 'org.gradle.caching' "$gp" 2>/dev/null || echo 'org.gradle.caching=true' >> "$gp"
+            grep -q 'org.gradle.jvmargs' "$gp" 2>/dev/null || echo 'org.gradle.jvmargs=-Xmx4g -XX:+UseParallelGC' >> "$gp"
+            grep -q 'android.enableR8.fullMode' "$gp" 2>/dev/null || echo 'android.enableR8.fullMode=false' >> "$gp"
+          done
+          # Prefetch common SDK platforms (hindari install di tengah flutter build)
+          if command -v sdkmanager >/dev/null 2>&1; then
+            yes | sdkmanager --licenses >/dev/null 2>&1 || true
+            sdkmanager "platforms;android-34" "platforms;android-33" "platforms;android-31" "build-tools;34.0.0" >/dev/null 2>&1 || true
+          fi
           echo "FAST primary=$TYPE mode=$BUILD_TYPE NDK=${{ env.NEED_NDK }} CPP=${{ env.HAS_CPP }} KT=${{ env.HAS_KOTLIN }}"
 
           build_gradle() {
@@ -515,10 +549,11 @@ jobs:
               } > local.properties
             fi
             run_gradle() {
+              local EXTRA="--build-cache --parallel -Dorg.gradle.parallel=true -Dkotlin.compiler.execution.strategy=in-process"
               if [ "$BUILD_TYPE" = "debug" ]; then
-                ./gradlew assembleDebug --stacktrace --no-daemon --no-configuration-cache -Dkotlin.compiler.execution.strategy=in-process "$@"
+                ./gradlew assembleDebug --stacktrace --no-daemon $EXTRA "$@"
               else
-                ./gradlew assembleRelease --stacktrace --no-daemon --no-configuration-cache -Dkotlin.compiler.execution.strategy=in-process "$@"
+                ./gradlew assembleRelease --stacktrace --no-daemon $EXTRA "$@"
               fi
             }
             # Retry HANYA kalau errornya memang jaringan/429 — error lain (misal
@@ -547,20 +582,29 @@ jobs:
           }
 
           if [ "$TYPE" = "flutter" ]; then
+            # ABI dari input workflow: arm32 | arm64 | both (default arm64 = cepat)
+            ABI_IN="${{ github.event.inputs.abi }}"
+            ABI_IN=$(echo "${ABI_IN:-arm64}" | tr 'A-Z' 'a-z' | tr -d ' ')
+            case "$ABI_IN" in
+              arm32|armeabi|android-arm) TARGET_PLAT="android-arm"; ABI_LABEL="ARM32" ;;
+              both|all|arm32+arm64|arm,arm64) TARGET_PLAT="android-arm,android-arm64"; ABI_LABEL="ARM32+ARM64" ;;
+              *) TARGET_PLAT="android-arm64"; ABI_LABEL="ARM64" ;;
+            esac
+            echo "ABI=$ABI_LABEL target-platform=$TARGET_PLAT"
+            echo "BUILD_ABI=$ABI_LABEL" >> "$GITHUB_ENV"
             FOK=0
             for ATTEMPT in 1 2; do
-              echo "Flutter build attempt $ATTEMPT ..."
+              echo "Flutter FAST build attempt $ATTEMPT ($ABI_LABEL) ..."
               LOGF="${RUNNER_TEMP:-/tmp}/flutter_attempt_${ATTEMPT}.log"
-              if [ "${{ env.HAS_CPP }}" = "1" ]; then
-                if flutter build apk --$BUILD_TYPE 2>&1 | tee "$LOGF"; then FOK=1; break; fi
-              else
-                if flutter build apk --$BUILD_TYPE --target-platform android-arm,android-arm64 2>&1 | tee "$LOGF"; then FOK=1; break; fi
+              if flutter build apk --$BUILD_TYPE --target-platform "$TARGET_PLAT" --no-pub 2>&1 | tee "$LOGF"; then
+                FOK=1
+                break
               fi
               if grep -qE "$NET_ERR_PATTERN" "$LOGF"; then
-                echo "Flutter build gagal attempt $ATTEMPT — terdeteksi error jaringan/429, tunggu lalu retry"
-                sleep $((ATTEMPT * 15))
+                echo "Flutter build gagal attempt $ATTEMPT — jaringan/429, retry singkat"
+                sleep $((ATTEMPT * 8))
               else
-                echo "Flutter build gagal attempt $ATTEMPT — error BUKAN jaringan (kemungkinan error kode/dependency project), stop, tidak dipaksa ulang"
+                echo "Flutter build gagal attempt $ATTEMPT — error project, stop (tidak dipaksa ulang)"
                 break
               fi
             done
