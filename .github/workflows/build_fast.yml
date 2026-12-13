@@ -442,7 +442,7 @@ jobs:
           grep -RIn 'ndkVersion' --include='*.gradle' --include='*.kts' . 2>/dev/null | head -20 || true
 
       - name: Setup Flutter
-        if: ${{ env.PROJECT_TYPE == 'flutter' }}
+        if: ${{ env.PROJECT_TYPE == 'flutter' || env.HAS_FLUTTER == '1' }}
         uses: subosito/flutter-action@main
         with:
           flutter-version: "3.41.9"
@@ -451,10 +451,59 @@ jobs:
 
       - name: Get dependencies
         working-directory: ${{ env.PROJECT_DIR }}
+        env:
+          BUILD_TYPE: ${{ github.event.inputs.build_type }}
         run: |
           set -e
           TYPE="${{ env.PROJECT_TYPE }}"
+          BUILD_TYPE="${BUILD_TYPE:-release}"
+          case "$BUILD_TYPE" in
+            debug|Debug) BUILD_TYPE=debug ;;
+            *) BUILD_TYPE=release ;;
+          esac
+          echo "PROJECT_TYPE=$TYPE  BUILD_TYPE=$BUILD_TYPE  PWD=$(pwd)"
+
+          # Jika deteksi salah tapi ada pubspec → paksa flutter
+          if [ "$TYPE" != "flutter" ] && [ -f pubspec.yaml ]; then
+            echo "Override: pubspec.yaml ditemukan → TYPE=flutter"
+            TYPE=flutter
+          fi
+
+          # Helper: build pure Gradle/Android (tanpa Flutter)
+          build_gradle() {
+            local DIR="${1:-.}"
+            echo "=== build_gradle dir=$DIR type=$BUILD_TYPE ==="
+            if [ -d "$DIR" ]; then
+              cd "$DIR"
+            fi
+            if [ -f ./gradlew ]; then
+              chmod +x ./gradlew
+              WRAPPER=./gradlew
+            elif [ -f gradlew ]; then
+              chmod +x gradlew
+              WRAPPER=./gradlew
+            else
+              echo "ERROR: gradlew tidak ditemukan di $(pwd)"
+              ls -la
+              return 1
+            fi
+            if [ "$BUILD_TYPE" = "debug" ]; then
+              $WRAPPER assembleDebug --no-daemon --stacktrace
+            else
+              $WRAPPER assembleRelease --no-daemon --stacktrace
+            fi
+          }
+
           if [ "$TYPE" = "flutter" ]; then
+            # Pastikan flutter ada (kalau Setup Flutter ke-skip karena deteksi salah)
+            if ! command -v flutter >/dev/null 2>&1; then
+              echo "Flutter belum di PATH — Setup Flutter kemungkinan di-skip. Coba install cepat..."
+              git clone https://github.com/flutter/flutter.git -b stable --depth 1 "$HOME/flutter" || true
+              export PATH="$HOME/flutter/bin:$PATH"
+              flutter --version || true
+            fi
+            command -v flutter >/dev/null 2>&1 || { echo "ERROR: flutter tidak tersedia"; exit 1; }
+
             # ABI: arm32 | arm64 | universal
             ABI_IN="${{ github.event.inputs.abi }}"
             ABI_IN=$(echo "${ABI_IN:-arm64}" | tr 'A-Z' 'a-z' | tr -d ' ')
@@ -478,38 +527,35 @@ jobs:
             echo "ABI=$ABI_LABEL target-platform=$TARGET_PLAT filters=$ABI_FILTERS"
             echo "BUILD_ABI=$ABI_LABEL" >> "$GITHUB_ENV"
             export ABI_FILTERS
+
+            # Inject abiFilters ke build.gradle / .kts
             echo "aW1wb3J0IG9zLCByZSwgcGF0aGxpYgpmaWx0ID0gb3MuZW52aXJvbi5nZXQoIkFCSV9GSUxURVJTIiwgImFybTY0LXY4YSIpCmZzID0gW3guc3RyaXAoKSBmb3IgeCBpbiBmaWx0LnNwbGl0KCIsIikgaWYgeC5zdHJpcCgpXQpnID0gIiwgIi5qb2luKCInIiArIGYgKyAiJyIgZm9yIGYgaW4gZnMpCmsgPSAiLCAiLmpvaW4oJyInICsgZiArICciJyBmb3IgZiBpbiBmcykKcHJpbnQoImFiaUZpbHRlcnM6IiwgZnMpCmZvciBwYXRoIGluIGxpc3QocGF0aGxpYi5QYXRoKCIuIikucmdsb2IoImJ1aWxkLmdyYWRsZSIpKSArIGxpc3QocGF0aGxpYi5QYXRoKCIuIikucmdsb2IoImJ1aWxkLmdyYWRsZS5rdHMiKSk6CiAgICBzID0gc3RyKHBhdGgpLnJlcGxhY2UoIlxcIiwgIi8iKQogICAgaWYgImFuZHJvaWQiIG5vdCBpbiBzOgogICAgICAgIGNvbnRpbnVlCiAgICB0cnk6CiAgICAgICAgdHh0ID0gcGF0aC5yZWFkX3RleHQoZW5jb2Rpbmc9InV0Zi04IiwgZXJyb3JzPSJpZ25vcmUiKQogICAgZXhjZXB0IEV4Y2VwdGlvbjoKICAgICAgICBjb250aW51ZQogICAgbyA9IHR4dAogICAgaWYgcGF0aC5uYW1lLmVuZHN3aXRoKCIua3RzIik6CiAgICAgICAgaWYgImFiaUZpbHRlcnMiIGluIHR4dDoKICAgICAgICAgICAgdHh0ID0gcmUuc3ViKHIiYWJpRmlsdGVyc1xzKlwrPVxzKmxpc3RPZlwoW14pXSpcKSIsICJhYmlGaWx0ZXJzICs9IGxpc3RPZigiICsgayArICIpIiwgdHh0KQogICAgICAgIGVsaWYgcmUuc2VhcmNoKHIiZGVmYXVsdENvbmZpZ1xzKlx7IiwgdHh0KToKICAgICAgICAgICAgdHh0ID0gcmUuc3ViKHIiKGRlZmF1bHRDb25maWdccypceykiLCByIlwxXG4gICAgICAgICAgICBuZGsge1xuICAgICAgICAgICAgICAgIGFiaUZpbHRlcnMgKz0gbGlzdE9mKCIgKyBrICsgciIpXG4gICAgICAgICAgICB9IiwgdHh0LCBjb3VudD0xKQogICAgZWxzZToKICAgICAgICBpZiAiYWJpRmlsdGVycyIgaW4gdHh0OgogICAgICAgICAgICB0eHQgPSByZS5zdWIociJhYmlGaWx0ZXJzXHMrW15cbl0rIiwgImFiaUZpbHRlcnMgIiArIGcsIHR4dCkKICAgICAgICBlbGlmIHJlLnNlYXJjaChyImRlZmF1bHRDb25maWdccypceyIsIHR4dCk6CiAgICAgICAgICAgIHR4dCA9IHJlLnN1YihyIihkZWZhdWx0Q29uZmlnXHMqXHspIiwgciJcMVxuICAgICAgICAgICAgbmRrIHtcbiAgICAgICAgICAgICAgICBhYmlGaWx0ZXJzICIgKyBnICsgciJcbiAgICAgICAgICAgIH0iLCB0eHQsIGNvdW50PTEpCiAgICBpZiB0eHQgIT0gbzoKICAgICAgICBwYXRoLndyaXRlX3RleHQodHh0LCBlbmNvZGluZz0idXRmLTgiKQogICAgICAgIHByaW50KCJwYXRjaGVkIiwgcGF0aCkK" | base64 -d > /tmp/inject_abi.py
             python3 /tmp/inject_abi.py || true
-            FOK=0
-            for ATTEMPT in 1 2; do
-              echo "Flutter FAST build attempt $ATTEMPT ($ABI_LABEL) ..."
-              LOGF="${RUNNER_TEMP:-/tmp}/flutter_attempt_${ATTEMPT}.log"
-              if flutter build apk --$BUILD_TYPE --target-platform "$TARGET_PLAT" --no-pub 2>&1 | tee "$LOGF"; then
-                FOK=1
-                break
-              fi
-              if grep -qE "$NET_ERR_PATTERN" "$LOGF"; then
-                echo "Flutter build gagal attempt $ATTEMPT — jaringan/429, retry singkat"
-                sleep $((ATTEMPT * 8))
-              else
-                echo "Flutter build gagal attempt $ATTEMPT — error project, stop (tidak dipaksa ulang)"
-                break
-              fi
-            done
-            if [ "$FOK" != "1" ]; then
-              echo "Flutter build gagal"
-              exit 1
-            fi
+
+            echo "=== flutter pub get ==="
+            flutter pub get
+
+            echo "=== flutter build apk ($BUILD_TYPE) target=$TARGET_PLAT ==="
+            # Satu kali saja — jangan paksa retry project error (biar fail cepat)
+            flutter build apk --$BUILD_TYPE --target-platform "$TARGET_PLAT"
+
           elif [ "$TYPE" = "react-native" ]; then
             if [ -d android ]; then build_gradle android; else build_gradle .; fi
+
           elif [ "$TYPE" = "android-gradle" ] || [ "$TYPE" = "android-ndk" ]; then
             if [ -d android ] && { [ -f android/gradlew ] || [ -f android/settings.gradle ] || [ -f android/settings.gradle.kts ]; }; then
               build_gradle android
             else
               build_gradle .
             fi
+
           else
+            # Fallback: coba flutter dulu, lalu gradle
             if [ -f pubspec.yaml ]; then
+              if ! command -v flutter >/dev/null 2>&1; then
+                git clone https://github.com/flutter/flutter.git -b stable --depth 1 "$HOME/flutter" || true
+                export PATH="$HOME/flutter/bin:$PATH"
+              fi
               flutter pub get || true
               flutter build apk --$BUILD_TYPE
             else
