@@ -169,9 +169,7 @@ jobs:
           echo "Workspace: ${GITHUB_WORKSPACE}"
           ls -la
 
-          # Ambil PROJECT_DIR dari step Extract (relatif ke workspace)
           ROOT="${{ env.PROJECT_DIR }}"
-          # Buang prefix absolut kalau ada
           ROOT="${ROOT#${GITHUB_WORKSPACE}/}"
           ROOT="${ROOT#/}"
 
@@ -180,35 +178,27 @@ jobs:
           elif [ -n "$ROOT" ] && [ -d "$ROOT" ]; then
             cd "$ROOT"
           elif [ -d project_raw ]; then
-            # Fallback: cari lagi di project_raw
             SUB=$(find project_raw -maxdepth 1 -mindepth 1 -type d 2>/dev/null | head -n 1)
-            if [ -n "$SUB" ] && [ -d "$SUB" ]; then
-              cd "$SUB"
-            else
-              cd project_raw
-            fi
+            if [ -n "$SUB" ] && [ -d "$SUB" ]; then cd "$SUB"; else cd project_raw; fi
           else
             echo "Project root tidak ditemukan"
             find . -maxdepth 3 -type d | head -40
             exit 1
           fi
 
-          # Naikkan ke root project yang benar (pubspec/gradle)
+          # Naik ke root project (pubspec / settings.gradle / gradlew / CMakeLists)
           climb=0
-          while [ $climb -lt 5 ]; do
-            if [ -f pubspec.yaml ] || [ -f settings.gradle ] || [ -f settings.gradle.kts ] || [ -f gradlew ] || [ -f build.gradle ] || [ -f build.gradle.kts ]; then
+          while [ $climb -lt 6 ]; do
+            if [ -f pubspec.yaml ] || [ -f settings.gradle ] || [ -f settings.gradle.kts ] || [ -f gradlew ] || [ -f build.gradle ] || [ -f build.gradle.kts ] || [ -f CMakeLists.txt ]; then
               break
             fi
-            FOUND=$(find . -maxdepth 4 \( -name pubspec.yaml -o -name settings.gradle -o -name settings.gradle.kts -o -name gradlew \) 2>/dev/null | head -n 1 || true)
-            if [ -z "$FOUND" ]; then
-              break
-            fi
+            FOUND=$(find . -maxdepth 4 \( -name pubspec.yaml -o -name settings.gradle -o -name settings.gradle.kts -o -name gradlew -o -name CMakeLists.txt \) 2>/dev/null | head -n 1 || true)
+            if [ -z "$FOUND" ]; then break; fi
             DIR=$(dirname "$FOUND")
             BN=$(basename "$DIR")
-            if [ "$BN" = "android" ]; then
-              # parent mungkin Flutter/RN
+            if [ "$BN" = "android" ] || [ "$BN" = "app" ]; then
               PARENT=$(dirname "$DIR")
-              if [ -f "$PARENT/pubspec.yaml" ] || [ -f "$PARENT/package.json" ]; then
+              if [ -f "$PARENT/pubspec.yaml" ] || [ -f "$PARENT/settings.gradle" ] || [ -f "$PARENT/settings.gradle.kts" ] || [ -f "$PARENT/gradlew" ]; then
                 DIR="$PARENT"
               fi
             fi
@@ -223,44 +213,75 @@ jobs:
 
           HAS_FLUTTER=0; HAS_CPP=0; HAS_KOTLIN=0; HAS_JAVA=0; HAS_GRADLE=0; HAS_RN=0; HAS_CMAKE=0; HAS_MANIFEST=0
 
+          # Flutter HANYA jika ada pubspec.yaml yang menyebut flutter SDK
           if [ -f pubspec.yaml ]; then
-            if grep -qiE 'flutter:|sdk:[[:space:]]*flutter' pubspec.yaml 2>/dev/null; then
+            if grep -qiE '^\s*flutter\s*:|sdk:\s*flutter' pubspec.yaml 2>/dev/null; then
               HAS_FLUTTER=1
-            elif [ -d lib ]; then
-              HAS_FLUTTER=1
-            else
+            elif [ -d lib ] && find lib -name '*.dart' 2>/dev/null | grep -q .; then
+              # pubspec ada + kode dart → anggap Flutter
               HAS_FLUTTER=1
             fi
+            # pubspec tanpa flutter/dart = BUKAN Flutter (mis. package Dart murni) → biarkan 0
           fi
 
+          # C++ / NDK
           if find . -maxdepth 8 -name CMakeLists.txt 2>/dev/null | grep -q .; then HAS_CMAKE=1; HAS_CPP=1; fi
-          if find . -maxdepth 8 \( -name '*.cpp' -o -name '*.cc' -o -name '*.cxx' -o -name '*.c' \) 2>/dev/null | grep -q .; then HAS_CPP=1; fi
+          if find . -maxdepth 8 \( -name '*.cpp' -o -name '*.cc' -o -name '*.cxx' -o -name '*.c' -o -name '*.h' -o -name '*.hpp' \) 2>/dev/null | grep -q .; then HAS_CPP=1; fi
+
+          # Kotlin / Java
           if find . -maxdepth 10 -name '*.kt' 2>/dev/null | grep -q .; then HAS_KOTLIN=1; fi
           if find . -maxdepth 10 -name '*.java' 2>/dev/null | grep -q .; then HAS_JAVA=1; fi
+
+          # Android manifest
           if find . -maxdepth 6 -name AndroidManifest.xml 2>/dev/null | grep -q .; then HAS_MANIFEST=1; fi
-          if [ -f gradlew ] || [ -f android/gradlew ] || [ -f settings.gradle ] || [ -f android/settings.gradle ] || [ -f settings.gradle.kts ] || [ -f android/settings.gradle.kts ] || [ -f build.gradle ] || [ -f android/build.gradle ] || [ -f build.gradle.kts ] || [ -f android/build.gradle.kts ]; then
+
+          # Gradle markers (Kotlin/Java Android project)
+          if [ -f gradlew ] || [ -f android/gradlew ] \
+            || [ -f settings.gradle ] || [ -f android/settings.gradle ] \
+            || [ -f settings.gradle.kts ] || [ -f android/settings.gradle.kts ] \
+            || [ -f build.gradle ] || [ -f android/build.gradle ] \
+            || [ -f build.gradle.kts ] || [ -f android/build.gradle.kts ]; then
             HAS_GRADLE=1
           fi
+
           if [ -f package.json ] && grep -qi react-native package.json 2>/dev/null; then HAS_RN=1; fi
 
+          # Primary driver — prioritas:
+          # 1) Flutter (kalau ada pubspec flutter) → flutter build akan bawa Kotlin/C++ di android/
+          # 2) React Native
+          # 3) Gradle Android (Kotlin/Java ± C++/NDK)
+          # 4) C++ + manifest tanpa gradle (jarang)
           TYPE=unknown
-          if [ "$HAS_FLUTTER" -eq 1 ]; then TYPE=flutter
-          elif [ "$HAS_RN" -eq 1 ]; then TYPE=react-native
-          elif [ "$HAS_GRADLE" -eq 1 ]; then TYPE=android-gradle
-          elif [ "$HAS_CPP" -eq 1 ] && [ "$HAS_MANIFEST" -eq 1 ]; then TYPE=android-ndk
-          elif [ "$HAS_MANIFEST" -eq 1 ]; then TYPE=android-gradle
+          if [ "$HAS_FLUTTER" -eq 1 ]; then
+            TYPE=flutter
+          elif [ "$HAS_RN" -eq 1 ]; then
+            TYPE=react-native
+          elif [ "$HAS_GRADLE" -eq 1 ]; then
+            if [ "$HAS_CPP" -eq 1 ] || [ "$HAS_CMAKE" -eq 1 ]; then
+              TYPE=android-ndk
+            else
+              TYPE=android-gradle
+            fi
+          elif [ "$HAS_CPP" -eq 1 ] && [ "$HAS_MANIFEST" -eq 1 ]; then
+            TYPE=android-ndk
+          elif [ "$HAS_MANIFEST" -eq 1 ]; then
+            TYPE=android-gradle
           fi
 
           NEED_NDK=0
           [ "$HAS_CPP" -eq 1 ] && NEED_NDK=1
           [ "$HAS_CMAKE" -eq 1 ] && NEED_NDK=1
           [ "$TYPE" = "android-ndk" ] && NEED_NDK=1
+          # Flutter + native code juga butuh NDK
+          [ "$TYPE" = "flutter" ] && [ "$HAS_CPP" -eq 1 ] && NEED_NDK=1
+          [ "$TYPE" = "flutter" ] && [ "$HAS_CMAKE" -eq 1 ] && NEED_NDK=1
 
           MIX=""
           [ "$HAS_FLUTTER" -eq 1 ] && MIX="$MIX Flutter"
           [ "$HAS_KOTLIN" -eq 1 ] && MIX="$MIX Kotlin"
           [ "$HAS_JAVA" -eq 1 ] && MIX="$MIX Java"
           [ "$HAS_CPP" -eq 1 ] && MIX="$MIX C/C++"
+          [ "$HAS_CMAKE" -eq 1 ] && MIX="$MIX CMake"
           [ "$HAS_RN" -eq 1 ] && MIX="$MIX ReactNative"
           MIX=$(echo $MIX)
 
@@ -278,6 +299,10 @@ jobs:
           echo "================================"
           echo "Primary driver : $TYPE"
           echo "Languages      : ${MIX:-unknown}"
+          echo "HAS_FLUTTER    : $HAS_FLUTTER  (hanya 1 jika pubspec+flutter)"
+          echo "HAS_GRADLE     : $HAS_GRADLE"
+          echo "HAS_KOTLIN     : $HAS_KOTLIN"
+          echo "HAS_CPP/CMAKE  : $HAS_CPP / $HAS_CMAKE"
           echo "NEED_NDK       : $NEED_NDK"
           echo "================================"
 
@@ -442,7 +467,7 @@ jobs:
           grep -RIn 'ndkVersion' --include='*.gradle' --include='*.kts' . 2>/dev/null | head -20 || true
 
       - name: Setup Flutter
-        if: ${{ env.PROJECT_TYPE == 'flutter' || env.HAS_FLUTTER == '1' }}
+        if: ${{ env.PROJECT_TYPE == 'flutter' }}
         uses: subosito/flutter-action@main
         with:
           flutter-version: "3.41.9"
@@ -462,104 +487,171 @@ jobs:
             *) BUILD_TYPE=release ;;
           esac
           echo "PROJECT_TYPE=$TYPE  BUILD_TYPE=$BUILD_TYPE  PWD=$(pwd)"
+          ls -la | head -30
 
-          # Jika deteksi salah tapi ada pubspec → paksa flutter
-          if [ "$TYPE" != "flutter" ] && [ -f pubspec.yaml ]; then
-            echo "Override: pubspec.yaml ditemukan → TYPE=flutter"
-            TYPE=flutter
-          fi
+          # ---- ABI selection ----
+          ABI_IN="${{ github.event.inputs.abi }}"
+          ABI_IN=$(echo "${ABI_IN:-arm64}" | tr 'A-Z' 'a-z' | tr -d ' ')
+          case "$ABI_IN" in
+            arm32|armeabi|android-arm)
+              TARGET_PLAT="android-arm"
+              ABI_FILTERS="armeabi-v7a"
+              ABI_LABEL="ARM32"
+              KEEP_ABIS="armeabi-v7a"
+              ;;
+            both|all|universal|arm32+arm64|arm,arm64)
+              TARGET_PLAT="android-arm,android-arm64,android-x64"
+              ABI_FILTERS="armeabi-v7a,arm64-v8a,x86_64"
+              ABI_LABEL="UNIVERSAL"
+              KEEP_ABIS="armeabi-v7a arm64-v8a x86_64"
+              ;;
+            *)
+              TARGET_PLAT="android-arm64"
+              ABI_FILTERS="arm64-v8a"
+              ABI_LABEL="ARM64"
+              KEEP_ABIS="arm64-v8a"
+              ;;
+          esac
+          echo "ABI=$ABI_LABEL filters=$ABI_FILTERS target=$TARGET_PLAT keep=$KEEP_ABIS"
+          echo "BUILD_ABI=$ABI_LABEL" >> "$GITHUB_ENV"
+          echo "KEEP_ABIS=$KEEP_ABIS" >> "$GITHUB_ENV"
+          export ABI_FILTERS KEEP_ABIS
 
-          # Helper: build pure Gradle/Android (tanpa Flutter)
+          # Inject abiFilters agresif ke build.gradle / .kts
+          python3 - <<'PYABI' || true
+          import os, re, pathlib
+          filt = os.environ.get("ABI_FILTERS", "arm64-v8a")
+          fs = [x.strip() for x in filt.split(",") if x.strip()]
+          g = ", ".join("'" + f + "'" for f in fs)   # groovy
+          k = ", ".join('"' + f + '"' for f in fs)   # kts
+          print("inject abiFilters:", fs)
+          paths = []
+          for root in [pathlib.Path("."), pathlib.Path("android")]:
+            if not root.exists():
+              continue
+            paths += list(root.rglob("build.gradle"))
+            paths += list(root.rglob("build.gradle.kts"))
+          seen=set()
+          for path in paths:
+            s = str(path).replace("\\", "/")
+            if s in seen: continue
+            seen.add(s)
+            # hanya file di bawah android/ atau yang berisi android {
+            try:
+              txt = path.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+              continue
+            if "android" not in txt and "android" not in s:
+              continue
+            o = txt
+            is_kts = path.name.endswith(".kts")
+            # hapus ndk { ... abiFilters ... } lama (sederhana)
+            txt = re.sub(r"ndk\s*\{[^{}]*abiFilters[^{}]*\}", "", txt, flags=re.I)
+            if is_kts:
+              block = "ndk {\n            abiFilters += listOf(" + k + ")\n        }"
+              if re.search(r"defaultConfig\s*\{", txt):
+                txt = re.sub(r"(defaultConfig\s*\{)", r"\1\n        " + block, txt, count=1)
+            else:
+              block = "ndk {\n            abiFilters " + g + "\n        }"
+              if re.search(r"defaultConfig\s*\{", txt):
+                txt = re.sub(r"(defaultConfig\s*\{)", r"\1\n        " + block, txt, count=1)
+            if txt != o:
+              path.write_text(txt, encoding="utf-8")
+              print("patched", path)
+          PYABI
+
+          # ---- Helper Gradle (Kotlin / Java / C++ NDK, BUKAN Flutter) ----
           build_gradle() {
             local DIR="${1:-.}"
+            local HERE
+            HERE="$(pwd)"
             echo "=== build_gradle dir=$DIR type=$BUILD_TYPE ==="
-            if [ -d "$DIR" ]; then
-              cd "$DIR"
-            fi
+            if [ -d "$DIR" ]; then cd "$DIR"; fi
             if [ -f ./gradlew ]; then
-              chmod +x ./gradlew
-              WRAPPER=./gradlew
+              chmod +x ./gradlew; WRAPPER=./gradlew
             elif [ -f gradlew ]; then
-              chmod +x gradlew
-              WRAPPER=./gradlew
+              chmod +x gradlew; WRAPPER=./gradlew
+            elif [ -f ../gradlew ]; then
+              cd ..; chmod +x ./gradlew; WRAPPER=./gradlew
             else
-              echo "ERROR: gradlew tidak ditemukan di $(pwd)"
-              ls -la
-              return 1
+              echo "ERROR: gradlew tidak ditemukan di $(pwd)"; ls -la; cd "$HERE"; return 1
             fi
+            echo "wrapper=$WRAPPER pwd=$(pwd)"
+            if [ -n "${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}" ]; then
+              SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+              touch local.properties
+              sed -i -E '/^sdk\.dir=/d' local.properties || true
+              echo "sdk.dir=$SDK" >> local.properties
+              if [ -n "${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}" ]; then
+                NDK="${ANDROID_NDK_HOME:-$ANDROID_NDK_ROOT}"
+                sed -i -E '/^ndk\.dir=/d' local.properties || true
+                echo "ndk.dir=$NDK" >> local.properties
+              fi
+              cat local.properties || true
+            fi
+            # batasi ABI juga lewat property (beberapa AGP respect ini)
+            export ANDROID_ABI="$ABI_FILTERS"
             if [ "$BUILD_TYPE" = "debug" ]; then
+              $WRAPPER assembleDebug --no-daemon --stacktrace -PreactNativeArchitectures="$ABI_FILTERS" || \
               $WRAPPER assembleDebug --no-daemon --stacktrace
             else
+              $WRAPPER assembleRelease --no-daemon --stacktrace -PreactNativeArchitectures="$ABI_FILTERS" || \
               $WRAPPER assembleRelease --no-daemon --stacktrace
             fi
+            cd "$HERE"
           }
 
+          # ---- Build by detected type (TIDAK paksa Flutter) ----
           if [ "$TYPE" = "flutter" ]; then
-            # Pastikan flutter ada (kalau Setup Flutter ke-skip karena deteksi salah)
             if ! command -v flutter >/dev/null 2>&1; then
-              echo "Flutter belum di PATH — Setup Flutter kemungkinan di-skip. Coba install cepat..."
-              git clone https://github.com/flutter/flutter.git -b stable --depth 1 "$HOME/flutter" || true
-              export PATH="$HOME/flutter/bin:$PATH"
-              flutter --version || true
+              echo "ERROR: Project Flutter tapi flutter tidak di PATH"
+              exit 1
             fi
-            command -v flutter >/dev/null 2>&1 || { echo "ERROR: flutter tidak tersedia"; exit 1; }
-
-            # ABI: arm32 | arm64 | universal
-            ABI_IN="${{ github.event.inputs.abi }}"
-            ABI_IN=$(echo "${ABI_IN:-arm64}" | tr 'A-Z' 'a-z' | tr -d ' ')
-            case "$ABI_IN" in
-              arm32|armeabi|android-arm)
-                TARGET_PLAT="android-arm"
-                ABI_FILTERS="armeabi-v7a"
-                ABI_LABEL="ARM32"
-                ;;
-              both|all|universal|arm32+arm64|arm,arm64)
-                TARGET_PLAT="android-arm,android-arm64"
-                ABI_FILTERS="armeabi-v7a,arm64-v8a,x86_64"
-                ABI_LABEL="UNIVERSAL"
-                ;;
-              *)
-                TARGET_PLAT="android-arm64"
-                ABI_FILTERS="arm64-v8a"
-                ABI_LABEL="ARM64"
-                ;;
-            esac
-            echo "ABI=$ABI_LABEL target-platform=$TARGET_PLAT filters=$ABI_FILTERS"
-            echo "BUILD_ABI=$ABI_LABEL" >> "$GITHUB_ENV"
-            export ABI_FILTERS
-
-            # Inject abiFilters ke build.gradle / .kts
-            echo "aW1wb3J0IG9zLCByZSwgcGF0aGxpYgpmaWx0ID0gb3MuZW52aXJvbi5nZXQoIkFCSV9GSUxURVJTIiwgImFybTY0LXY4YSIpCmZzID0gW3guc3RyaXAoKSBmb3IgeCBpbiBmaWx0LnNwbGl0KCIsIikgaWYgeC5zdHJpcCgpXQpnID0gIiwgIi5qb2luKCInIiArIGYgKyAiJyIgZm9yIGYgaW4gZnMpCmsgPSAiLCAiLmpvaW4oJyInICsgZiArICciJyBmb3IgZiBpbiBmcykKcHJpbnQoImFiaUZpbHRlcnM6IiwgZnMpCmZvciBwYXRoIGluIGxpc3QocGF0aGxpYi5QYXRoKCIuIikucmdsb2IoImJ1aWxkLmdyYWRsZSIpKSArIGxpc3QocGF0aGxpYi5QYXRoKCIuIikucmdsb2IoImJ1aWxkLmdyYWRsZS5rdHMiKSk6CiAgICBzID0gc3RyKHBhdGgpLnJlcGxhY2UoIlxcIiwgIi8iKQogICAgaWYgImFuZHJvaWQiIG5vdCBpbiBzOgogICAgICAgIGNvbnRpbnVlCiAgICB0cnk6CiAgICAgICAgdHh0ID0gcGF0aC5yZWFkX3RleHQoZW5jb2Rpbmc9InV0Zi04IiwgZXJyb3JzPSJpZ25vcmUiKQogICAgZXhjZXB0IEV4Y2VwdGlvbjoKICAgICAgICBjb250aW51ZQogICAgbyA9IHR4dAogICAgaWYgcGF0aC5uYW1lLmVuZHN3aXRoKCIua3RzIik6CiAgICAgICAgaWYgImFiaUZpbHRlcnMiIGluIHR4dDoKICAgICAgICAgICAgdHh0ID0gcmUuc3ViKHIiYWJpRmlsdGVyc1xzKlwrPVxzKmxpc3RPZlwoW14pXSpcKSIsICJhYmlGaWx0ZXJzICs9IGxpc3RPZigiICsgayArICIpIiwgdHh0KQogICAgICAgIGVsaWYgcmUuc2VhcmNoKHIiZGVmYXVsdENvbmZpZ1xzKlx7IiwgdHh0KToKICAgICAgICAgICAgdHh0ID0gcmUuc3ViKHIiKGRlZmF1bHRDb25maWdccypceykiLCByIlwxXG4gICAgICAgICAgICBuZGsge1xuICAgICAgICAgICAgICAgIGFiaUZpbHRlcnMgKz0gbGlzdE9mKCIgKyBrICsgciIpXG4gICAgICAgICAgICB9IiwgdHh0LCBjb3VudD0xKQogICAgZWxzZToKICAgICAgICBpZiAiYWJpRmlsdGVycyIgaW4gdHh0OgogICAgICAgICAgICB0eHQgPSByZS5zdWIociJhYmlGaWx0ZXJzXHMrW15cbl0rIiwgImFiaUZpbHRlcnMgIiArIGcsIHR4dCkKICAgICAgICBlbGlmIHJlLnNlYXJjaChyImRlZmF1bHRDb25maWdccypceyIsIHR4dCk6CiAgICAgICAgICAgIHR4dCA9IHJlLnN1YihyIihkZWZhdWx0Q29uZmlnXHMqXHspIiwgciJcMVxuICAgICAgICAgICAgbmRrIHtcbiAgICAgICAgICAgICAgICBhYmlGaWx0ZXJzICIgKyBnICsgciJcbiAgICAgICAgICAgIH0iLCB0eHQsIGNvdW50PTEpCiAgICBpZiB0eHQgIT0gbzoKICAgICAgICBwYXRoLndyaXRlX3RleHQodHh0LCBlbmNvZGluZz0idXRmLTgiKQogICAgICAgIHByaW50KCJwYXRjaGVkIiwgcGF0aCkK" | base64 -d > /tmp/inject_abi.py
-            python3 /tmp/inject_abi.py || true
-
-            echo "=== flutter pub get ==="
+            echo "=== Flutter build (bisa include Kotlin/C++ di android/) ==="
             flutter pub get
-
-            echo "=== flutter build apk ($BUILD_TYPE) target=$TARGET_PLAT ==="
-            # Satu kali saja — jangan paksa retry project error (biar fail cepat)
             flutter build apk --$BUILD_TYPE --target-platform "$TARGET_PLAT"
 
           elif [ "$TYPE" = "react-native" ]; then
-            if [ -d android ]; then build_gradle android; else build_gradle .; fi
-
-          elif [ "$TYPE" = "android-gradle" ] || [ "$TYPE" = "android-ndk" ]; then
             if [ -d android ] && { [ -f android/gradlew ] || [ -f android/settings.gradle ] || [ -f android/settings.gradle.kts ]; }; then
               build_gradle android
             else
               build_gradle .
             fi
 
-          else
-            # Fallback: coba flutter dulu, lalu gradle
-            if [ -f pubspec.yaml ]; then
-              if ! command -v flutter >/dev/null 2>&1; then
-                git clone https://github.com/flutter/flutter.git -b stable --depth 1 "$HOME/flutter" || true
-                export PATH="$HOME/flutter/bin:$PATH"
-              fi
-              flutter pub get || true
-              flutter build apk --$BUILD_TYPE
+          elif [ "$TYPE" = "android-gradle" ] || [ "$TYPE" = "android-ndk" ]; then
+            echo "=== Pure Android Gradle/NDK (Kotlin/Java/C++) — BUKAN Flutter ==="
+            if [ -d android ] && { [ -f android/gradlew ] || [ -f android/settings.gradle ] || [ -f android/settings.gradle.kts ]; }; then
+              build_gradle android
+            elif [ -f gradlew ] || [ -f settings.gradle ] || [ -f settings.gradle.kts ] || [ -f build.gradle ] || [ -f build.gradle.kts ]; then
+              build_gradle .
             else
-              build_gradle . || build_gradle android
+              GW=$(find . -maxdepth 4 -name gradlew 2>/dev/null | head -n 1 || true)
+              if [ -n "$GW" ]; then
+                build_gradle "$(dirname "$GW")"
+              else
+                echo "ERROR: gradlew / settings.gradle tidak ditemukan"
+                find . -maxdepth 4 -type f \( -name 'gradlew' -o -name 'settings.gradle*' -o -name 'build.gradle*' -o -name 'CMakeLists.txt' -o -name '*.kt' -o -name '*.cpp' -o -name 'pubspec.yaml' \) | head -50
+                exit 1
+              fi
+            fi
+
+          else
+            # unknown — deteksi lokal, tetap tanpa paksa flutter
+            if [ -f pubspec.yaml ] && grep -qiE 'flutter:|sdk:\s*flutter' pubspec.yaml 2>/dev/null; then
+              command -v flutter >/dev/null 2>&1 || { echo "ERROR: Flutter project tapi flutter tidak ada"; exit 1; }
+              flutter pub get
+              flutter build apk --$BUILD_TYPE --target-platform "$TARGET_PLAT"
+            elif [ -f gradlew ] || [ -f android/gradlew ] || [ -f settings.gradle ] || [ -f settings.gradle.kts ] || [ -f android/settings.gradle ] || [ -f android/settings.gradle.kts ]; then
+              if [ -d android ] && { [ -f android/gradlew ] || [ -f android/settings.gradle ] || [ -f android/settings.gradle.kts ]; }; then
+                build_gradle android
+              else
+                build_gradle .
+              fi
+            else
+              echo "ERROR: Tipe project tidak dikenali"
+              echo "TYPE=$TYPE"
+              ls -la
+              exit 1
             fi
           fi
 
@@ -571,6 +663,77 @@ jobs:
           test -n "$APK_FOUND"
           mkdir -p "$GITHUB_WORKSPACE/apk_out"
           cp -f "$APK_FOUND" "$GITHUB_WORKSPACE/apk_out/app.apk"
+
+          KEEP_ABIS="${{ env.KEEP_ABIS }}"
+          if [ -z "$KEEP_ABIS" ]; then
+            case "${{ env.BUILD_ABI }}" in
+              ARM32) KEEP_ABIS="armeabi-v7a" ;;
+              UNIVERSAL) KEEP_ABIS="armeabi-v7a arm64-v8a x86_64" ;;
+              *) KEEP_ABIS="arm64-v8a" ;;
+            esac
+          fi
+          echo "Strip APK ABI — keep only: $KEEP_ABIS"
+          export KEEP_ABIS
+          python3 - <<'PYSTRIP'
+          import os, zipfile, tempfile, shutil, pathlib
+          apk = pathlib.Path(os.environ["GITHUB_WORKSPACE"]) / "apk_out" / "app.apk"
+          keep = set(os.environ.get("KEEP_ABIS", "arm64-v8a").split())
+          print("KEEP", keep)
+          tmp = pathlib.Path(tempfile.mkdtemp()) / "app.apk"
+          removed = []
+          kept = []
+          with zipfile.ZipFile(apk, "r") as zin, zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+              for info in zin.infolist():
+                  name = info.filename
+                  if name.startswith("lib/"):
+                      parts = name.split("/")
+                      if len(parts) >= 2 and parts[1]:
+                          abi = parts[1]
+                          if abi not in keep:
+                              removed.append(name)
+                              continue
+                          kept.append(abi)
+                  # skip old signature so we can re-sign cleanly
+                  if name.startswith("META-INF/") and (name.endswith(".SF") or name.endswith(".RSA") or name.endswith(".DSA") or name.endswith(".EC") or name == "META-INF/MANIFEST.MF"):
+                      removed.append(name)
+                      continue
+                  zout.writestr(info, zin.read(info.filename))
+          shutil.move(str(tmp), str(apk))
+          print("ABIs kept:", sorted(set(kept)))
+          print("Removed entries:", len(removed))
+          PYSTRIP
+
+          # Re-sign + align (strip merusak signature)
+          echo "=== zipalign + apksigner ==="
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          BUILD_TOOLS=$(ls -d "$SDK"/build-tools/* 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$BUILD_TOOLS" ]; then
+            mkdir -p "$HOME/.android"
+            if [ ! -f "$HOME/.android/debug.keystore" ]; then
+              keytool -genkeypair -v -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US" || true
+            fi
+            "$BUILD_TOOLS/zipalign" -p -f 4 "$GITHUB_WORKSPACE/apk_out/app.apk" "$GITHUB_WORKSPACE/apk_out/app-aligned.apk" || cp "$GITHUB_WORKSPACE/apk_out/app.apk" "$GITHUB_WORKSPACE/apk_out/app-aligned.apk"
+            if [ -x "$BUILD_TOOLS/apksigner" ]; then
+              "$BUILD_TOOLS/apksigner" sign --ks "$HOME/.android/debug.keystore" --ks-pass pass:android --key-pass pass:android --ks-key-alias androiddebugkey "$GITHUB_WORKSPACE/apk_out/app-aligned.apk"
+              "$BUILD_TOOLS/apksigner" verify "$GITHUB_WORKSPACE/apk_out/app-aligned.apk" || true
+            fi
+            mv -f "$GITHUB_WORKSPACE/apk_out/app-aligned.apk" "$GITHUB_WORKSPACE/apk_out/app.apk"
+          else
+            echo "WARN: build-tools tidak ada — skip zipalign/sign"
+          fi
+
+          echo "=== lib/ di APK final ==="
+          python3 - <<'PYV'
+          import zipfile, pathlib, os
+          apk = pathlib.Path(os.environ["GITHUB_WORKSPACE"]) / "apk_out" / "app.apk"
+          abis=set()
+          with zipfile.ZipFile(apk) as z:
+              for n in z.namelist():
+                  if n.startswith("lib/") and n.count("/")>=2:
+                      abis.add(n.split("/")[1])
+          print("lib/ ABIs:", sorted(abis) if abis else "(no native libs / pure Java)")
+          PYV
+
           SIZE=$(stat -c%s "$GITHUB_WORKSPACE/apk_out/app.apk")
           echo "APK_SIZE=$SIZE" >> "$GITHUB_ENV"
           ls -lh "$GITHUB_WORKSPACE/apk_out/app.apk"
