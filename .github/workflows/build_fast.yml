@@ -299,6 +299,12 @@ jobs:
           mkdir -p "$HOME/.gradle"
           cat > "$HOME/.gradle/init.gradle" <<'EOF'
           // Mirror repos — kurangi 429 Too Many Requests dari Maven Central / plugins.gradle.org
+          // PENTING: mirror di-clear() dulu lalu ditaruh PALING DEPAN, baru repo resmi
+          // ditaruh di BELAKANG sebagai fallback terakhir. Kalau cuma di-append (tanpa
+          // clear), repo resmi yang sudah dideklarasikan project sendiri di
+          // settings.gradle(.kts) tetap dicoba LEBIH DULU dan tetap kena 429 berkali-kali
+          // sebelum akhirnya nyerah — itu sebabnya build bisa "macet" lama walau mirror
+          // sudah dipasang.
           def mirrors = {
             maven { url 'https://maven.aliyun.com/repository/google' }
             maven { url 'https://maven.aliyun.com/repository/central' }
@@ -311,9 +317,11 @@ jobs:
           }
           settingsEvaluated { settings ->
             try {
+              settings.pluginManagement.repositories.clear()
               settings.pluginManagement.repositories mirrors
             } catch (Throwable ignored) {}
             try {
+              settings.dependencyResolutionManagement.repositories.clear()
               settings.dependencyResolutionManagement.repositories mirrors
             } catch (Throwable ignored) {}
           }
@@ -325,25 +333,29 @@ jobs:
             // Repo mirror tetap masuk lewat settingsEvaluated di atas untuk project jenis ini.
             try {
               buildscript {
+                repositories.clear()
                 repositories mirrors
               }
             } catch (Throwable ignored) {}
             try {
+              repositories.clear()
               repositories mirrors
             } catch (Throwable ignored) {}
           }
           EOF
-          # Timeout lebih longgar saat rate-limit
+          # Timeout + retry internal gradle dipotong pendek: mirror sudah ditaruh
+          # paling depan, jadi kalau masih gagal juga, lebih baik cepat pindah/nyerah
+          # daripada buang waktu retry berkali-kali ke host yang sama (bikin "macet").
           mkdir -p "$HOME/.gradle"
           cat >> "$HOME/.gradle/gradle.properties" <<'EOF'
           org.gradle.daemon=false
           org.gradle.parallel=true
           org.gradle.caching=true
           org.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8
-          systemProp.org.gradle.internal.http.connectionTimeout=180000
-          systemProp.org.gradle.internal.http.socketTimeout=180000
-          systemProp.org.gradle.internal.repository.max.retries=5
-          systemProp.org.gradle.internal.repository.max.backoff.ms=5000
+          systemProp.org.gradle.internal.http.connectionTimeout=60000
+          systemProp.org.gradle.internal.http.socketTimeout=60000
+          systemProp.org.gradle.internal.repository.max.retries=2
+          systemProp.org.gradle.internal.repository.max.backoff.ms=1000
           EOF
           echo "Gradle init.gradle + mirrors OK"
           cat "$HOME/.gradle/init.gradle" | head -20
@@ -469,6 +481,11 @@ jobs:
           ANDROID_NDK_ROOT: ${{ env.ANDROID_NDK_ROOT }}
         run: |
           set -e
+          set -o pipefail
+          # Pola error jaringan/429 — HANYA error jenis ini yang layak di-retry.
+          # Error lain (kode project salah, config salah, dependency gak ada, dll)
+          # langsung berhenti, TIDAK dipaksa build ulang, biar gak buang waktu lama.
+          NET_ERR_PATTERN='429|[Tt]oo [Mm]any [Rr]equests|[Cc]ould not GET|[Cc]ould not HEAD|[Cc]ould not resolve|[Cc]ould not get resource|[Cc]onnection timed out|[Cc]onnection reset|[Ss]ocket timeout|[Tt]emporary failure in name resolution|[Nn]etwork is unreachable|Read timed out|[Rr]emote host terminated'
           TYPE="${{ env.PROJECT_TYPE }}"
           BUILD_TYPE="${{ github.event.inputs.build_type }}"
           if [ "$BUILD_TYPE" != "debug" ]; then BUILD_TYPE="release"; fi
@@ -504,19 +521,26 @@ jobs:
                 ./gradlew assembleRelease --stacktrace --no-daemon --no-configuration-cache -Dkotlin.compiler.execution.strategy=in-process "$@"
               fi
             }
-            # Retry 2x saat 429 / network dependency
+            # Retry HANYA kalau errornya memang jaringan/429 — error lain (misal
+            # kode/config project yang salah) langsung berhenti, tidak dipaksa ulang.
             OK=0
-            for ATTEMPT in 1 2 3; do
+            for ATTEMPT in 1 2; do
               echo "Gradle attempt $ATTEMPT ..."
-              if run_gradle; then
+              LOGF="${RUNNER_TEMP:-/tmp}/gradle_attempt_${ATTEMPT}.log"
+              if run_gradle 2>&1 | tee "$LOGF"; then
                 OK=1
                 break
               fi
-              echo "Gradle gagal attempt $ATTEMPT — tunggu lalu retry (anti 429)"
-              sleep $((ATTEMPT * 15))
+              if grep -qE "$NET_ERR_PATTERN" "$LOGF"; then
+                echo "Gradle gagal attempt $ATTEMPT — terdeteksi error jaringan/429, tunggu lalu retry"
+                sleep $((ATTEMPT * 15))
+              else
+                echo "Gradle gagal attempt $ATTEMPT — error BUKAN jaringan (kode/config project), stop, tidak retry lagi"
+                break
+              fi
             done
             if [ "$OK" != "1" ]; then
-              echo "Gradle gagal setelah 3 attempt"
+              echo "Gradle gagal"
               return 1
             fi
             cd "$ORIG"
@@ -524,18 +548,24 @@ jobs:
 
           if [ "$TYPE" = "flutter" ]; then
             FOK=0
-            for ATTEMPT in 1 2 3; do
+            for ATTEMPT in 1 2; do
               echo "Flutter build attempt $ATTEMPT ..."
+              LOGF="${RUNNER_TEMP:-/tmp}/flutter_attempt_${ATTEMPT}.log"
               if [ "${{ env.HAS_CPP }}" = "1" ]; then
-                if flutter build apk --$BUILD_TYPE; then FOK=1; break; fi
+                if flutter build apk --$BUILD_TYPE 2>&1 | tee "$LOGF"; then FOK=1; break; fi
               else
-                if flutter build apk --$BUILD_TYPE --target-platform android-arm,android-arm64; then FOK=1; break; fi
+                if flutter build apk --$BUILD_TYPE --target-platform android-arm,android-arm64 2>&1 | tee "$LOGF"; then FOK=1; break; fi
               fi
-              echo "Flutter build gagal attempt $ATTEMPT — retry (anti Maven 429)"
-              sleep $((ATTEMPT * 15))
+              if grep -qE "$NET_ERR_PATTERN" "$LOGF"; then
+                echo "Flutter build gagal attempt $ATTEMPT — terdeteksi error jaringan/429, tunggu lalu retry"
+                sleep $((ATTEMPT * 15))
+              else
+                echo "Flutter build gagal attempt $ATTEMPT — error BUKAN jaringan (kemungkinan error kode/dependency project), stop, tidak dipaksa ulang"
+                break
+              fi
             done
             if [ "$FOK" != "1" ]; then
-              echo "Flutter build gagal setelah 3 attempt"
+              echo "Flutter build gagal"
               exit 1
             fi
           elif [ "$TYPE" = "react-native" ]; then
