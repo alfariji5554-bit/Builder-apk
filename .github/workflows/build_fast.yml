@@ -213,22 +213,20 @@ jobs:
 
           HAS_FLUTTER=0; HAS_CPP=0; HAS_KOTLIN=0; HAS_JAVA=0; HAS_GRADLE=0; HAS_RN=0; HAS_CMAKE=0; HAS_MANIFEST=0
 
-          # Flutter HANYA jika ada pubspec.yaml yang menyebut flutter SDK
+          # Flutter → marker: pubspec.yaml (+ sdk: flutter / kode .dart)
           if [ -f pubspec.yaml ]; then
-            if grep -qiE '^\s*flutter\s*:|sdk:\s*flutter' pubspec.yaml 2>/dev/null; then
+            if grep -qiE 'sdk:[[:space:]]*flutter|^[[:space:]]*flutter:' pubspec.yaml 2>/dev/null; then
               HAS_FLUTTER=1
-            elif [ -d lib ] && find lib -name '*.dart' 2>/dev/null | grep -q .; then
-              # pubspec ada + kode dart → anggap Flutter
+            elif [ -d lib ] && find lib -maxdepth 3 -name '*.dart' 2>/dev/null | grep -q .; then
               HAS_FLUTTER=1
             fi
-            # pubspec tanpa flutter/dart = BUKAN Flutter (mis. package Dart murni) → biarkan 0
           fi
 
-          # C++ / NDK
+          # C++ / NDK → marker utama: CMakeLists.txt (+ source native)
           if find . -maxdepth 8 -name CMakeLists.txt 2>/dev/null | grep -q .; then HAS_CMAKE=1; HAS_CPP=1; fi
           if find . -maxdepth 8 \( -name '*.cpp' -o -name '*.cc' -o -name '*.cxx' -o -name '*.c' -o -name '*.h' -o -name '*.hpp' \) 2>/dev/null | grep -q .; then HAS_CPP=1; fi
 
-          # Kotlin / Java
+          # Kotlin / Java → marker: *.kt / *.java (+ gradle di bawah)
           if find . -maxdepth 10 -name '*.kt' 2>/dev/null | grep -q .; then HAS_KOTLIN=1; fi
           if find . -maxdepth 10 -name '*.java' 2>/dev/null | grep -q .; then HAS_JAVA=1; fi
 
@@ -474,7 +472,7 @@ jobs:
           channel: "stable"
           cache: true
 
-      - name: Get dependencies
+      - name: Build APK
         working-directory: ${{ env.PROJECT_DIR }}
         env:
           BUILD_TYPE: ${{ github.event.inputs.build_type }}
