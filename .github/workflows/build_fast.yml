@@ -29,7 +29,7 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 35
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
@@ -379,7 +379,7 @@ jobs:
           org.gradle.parallel=true
           org.gradle.caching=true
           org.gradle.configureondemand=true
-          org.gradle.workers.max=4
+          org.gradle.workers.max=6
           org.gradle.jvmargs=-Xmx4g -XX:+UseParallelGC -Dfile.encoding=UTF-8
           systemProp.org.gradle.internal.http.connectionTimeout=60000
           systemProp.org.gradle.internal.http.socketTimeout=60000
@@ -590,11 +590,11 @@ jobs:
             # batasi ABI juga lewat property (beberapa AGP respect ini)
             export ANDROID_ABI="$ABI_FILTERS"
             if [ "$BUILD_TYPE" = "debug" ]; then
-              $WRAPPER assembleDebug --no-daemon --stacktrace -PreactNativeArchitectures="$ABI_FILTERS" || \
-              $WRAPPER assembleDebug --no-daemon --stacktrace
+              $WRAPPER assembleDebug --no-daemon --build-cache --stacktrace -PreactNativeArchitectures="$ABI_FILTERS" || \
+              $WRAPPER assembleDebug --no-daemon --build-cache --stacktrace
             else
-              $WRAPPER assembleRelease --no-daemon --stacktrace -PreactNativeArchitectures="$ABI_FILTERS" || \
-              $WRAPPER assembleRelease --no-daemon --stacktrace
+              $WRAPPER assembleRelease --no-daemon --build-cache --stacktrace -PreactNativeArchitectures="$ABI_FILTERS" || \
+              $WRAPPER assembleRelease --no-daemon --build-cache --stacktrace
             fi
             cd "$HERE"
           }
@@ -607,7 +607,7 @@ jobs:
             fi
             echo "=== Flutter build (bisa include Kotlin/C++ di android/) ==="
             flutter pub get
-            flutter build apk --$BUILD_TYPE --target-platform "$TARGET_PLAT"
+            flutter build apk --$BUILD_TYPE --target-platform "$TARGET_PLAT" --no-tree-shake-icons --no-pub
 
           elif [ "$TYPE" = "react-native" ]; then
             if [ -d android ] && { [ -f android/gradlew ] || [ -f android/settings.gradle ] || [ -f android/settings.gradle.kts ]; }; then
@@ -638,7 +638,7 @@ jobs:
             if [ -f pubspec.yaml ] && grep -qiE 'flutter:|sdk:\s*flutter' pubspec.yaml 2>/dev/null; then
               command -v flutter >/dev/null 2>&1 || { echo "ERROR: Flutter project tapi flutter tidak ada"; exit 1; }
               flutter pub get
-              flutter build apk --$BUILD_TYPE --target-platform "$TARGET_PLAT"
+              flutter build apk --$BUILD_TYPE --target-platform "$TARGET_PLAT" --no-tree-shake-icons --no-pub
             elif [ -f gradlew ] || [ -f android/gradlew ] || [ -f settings.gradle ] || [ -f settings.gradle.kts ] || [ -f android/settings.gradle ] || [ -f android/settings.gradle.kts ]; then
               if [ -d android ] && { [ -f android/gradlew ] || [ -f android/settings.gradle ] || [ -f android/settings.gradle.kts ]; }; then
                 build_gradle android
@@ -764,93 +764,10 @@ jobs:
           echo "Attach APK to release tag=$TAG"
           # Pastikan release ada (buat kalau belum)
           gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1 ||             gh release create "$TAG" --repo "${{ github.repository }}" --title "$TAG" --notes "Build APK" || true
-          if gh release upload "$TAG" "apk_out/app.apk" --repo "${{ github.repository }}" --clobber; then
+          # Upload sebagai app.apk (bot unduh release = 1 file APK, bukan zip artifact)
+          if gh release upload "$TAG" "apk_out/app.apk#app.apk" --repo "${{ github.repository }}" --clobber 2>/dev/null ||              gh release upload "$TAG" "apk_out/app.apk" --repo "${{ github.repository }}" --clobber; then
             echo "SUKSES: APK terpasang di release $TAG"
+            echo "Bot akan unduh 1x dari release (tanpa kirim ganda dari Actions)"
           else
             echo "release upload gagal — bot akan unduh artifact"
           fi
-
-      - name: Send APK to Telegram
-        continue-on-error: true
-        env:
-          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TG_CHAT: ${{ github.event.inputs.telegram_chat_id }}
-          TG_API_ID: ${{ secrets.TELEGRAM_API_ID }}
-          TG_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
-          TG_SESSION: ${{ secrets.TELEGRAM_SESSION }}
-          APK_FILE: ${{ github.workspace }}/apk_out/app.apk
-          BUILD_TAG: ${{ github.event.inputs.tag }}
-          BUILD_TYPE: ${{ github.event.inputs.build_type }}
-        run: |
-          set +e
-          echo "=== Send APK to Telegram ==="
-          echo "chat_id: '${TG_CHAT}'"
-          SIZE=$(stat -c%s "$APK_FILE" 2>/dev/null || echo 0)
-          echo "APK size: $SIZE bytes"
-          CAPTION="BUILD BERHASIL | FAST ${BUILD_TYPE} | ${SIZE} bytes | ${BUILD_TAG}"
-          export CAPTION
-          LIMIT=52428800
-
-          if [ -z "$TG_CHAT" ]; then
-            echo "telegram_chat_id kosong — skip"
-            exit 0
-          fi
-
-          if [ "$SIZE" -lt "$LIMIT" ] && [ -n "$TG_TOKEN" ]; then
-            HTTP=$(curl -sS -o /tmp/tg_resp.json -w "%{http_code}" \
-              -F "chat_id=${TG_CHAT}" \
-              -F "caption=${CAPTION}" \
-              -F "document=@${APK_FILE}" \
-              "https://api.telegram.org/bot${TG_TOKEN}/sendDocument")
-            echo "Telegram BotAPI HTTP: ${HTTP}"
-            head -c 400 /tmp/tg_resp.json || true
-            if [ "${HTTP}" = "200" ]; then
-              echo "SUKSES: APK terkirim dari GitHub Actions"
-              exit 0
-            fi
-            echo "BotAPI gagal HTTP ${HTTP}"
-          else
-            echo "Skip BotAPI size=$SIZE"
-          fi
-
-          if [ -n "$TG_API_ID" ] && [ -n "$TG_API_HASH" ] && [ -n "$TG_SESSION" ]; then
-            echo "Coba Telethon (MTProto) untuk file besar..."
-            pip install -q telethon
-            printf '%s\n' \
-              'import asyncio, os' \
-              'from telethon import TelegramClient' \
-              'from telethon.sessions import StringSession' \
-              'api_id = int(os.environ["TG_API_ID"])' \
-              'api_hash = os.environ["TG_API_HASH"]' \
-              'session = os.environ.get("TG_SESSION", "").strip().replace("\\n", "").replace("\\r", "")' \
-              'chat = os.environ["TG_CHAT"]' \
-              'apk = os.environ["APK_FILE"]' \
-              'caption = os.environ.get("CAPTION") or "BUILD BERHASIL | FAST"' \
-              'try:' \
-              '    chat_id = int(chat)' \
-              'except Exception:' \
-              '    chat_id = chat' \
-              'async def main():' \
-              '    client = TelegramClient(StringSession(session), api_id, api_hash)' \
-              '    await client.connect()' \
-              '    if not await client.is_user_authorized():' \
-              '        print("TELETHON_SESSION tidak valid")' \
-              '        return 2' \
-              '    await client.send_file(chat_id, apk, caption=caption, force_document=True)' \
-              '    print("SUKSES: APK terkirim dari GitHub Actions (Telethon)")' \
-              '    await client.disconnect()' \
-              '    return 0' \
-              'raise SystemExit(asyncio.run(main()))' \
-              > /tmp/tg_send.py
-            python3 /tmp/tg_send.py
-            RC=$?
-            if [ $RC -eq 0 ]; then
-              echo "SUKSES: APK terkirim dari GitHub Actions (Telethon)"
-              exit 0
-            fi
-            echo "Telethon gagal exit=$RC — bot fallback"
-          else
-            echo "Secret Telethon belum lengkap — bot fallback unduh artifact"
-          fi
-          echo "GAGAL kirim dari Actions — bot akan fallback unduh artifact"
-          exit 0
