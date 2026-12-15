@@ -472,6 +472,57 @@ jobs:
           channel: "stable"
           cache: true
 
+      - name: Patch native project (CMake / NDK)
+        if: ${{ env.NEED_NDK == '1' || env.HAS_CMAKE == '1' || env.HAS_CPP == '1' }}
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -e
+          echo "=== Patch CMake / NDK project (anti FC missing .so) ==="
+          # Unpin cmake version yang sering tidak ada di runner (mis. 3.22.1)
+          find . -maxdepth 6 \( -name 'build.gradle' -o -name 'build.gradle.kts' \) -print0 2>/dev/null | while IFS= read -r -d '' f; do
+            python3 -c '
+          import sys,re
+          path=sys.argv[1]
+          t=open(path,encoding="utf-8",errors="ignore").read()
+          o=t
+          t=re.sub(r"(externalNativeBuild\s*\{[^}]*cmake\s*\{[^}]*?)version\s+[\"\x27][^\"\x27]+[\"\x27]\s*", r"\1", t, flags=re.S|re.I)
+          t=re.sub(r"(cmake\s*\{[^}]*?)version\s+[\"\x27][^\"\x27]+[\"\x27]\s*", r"\1", t, flags=re.S|re.I)
+          if t!=o:
+            open(path,"w",encoding="utf-8").write(t)
+            print("unpinned cmake version in", path)
+          ' "$f"
+          done
+          # Link log/android ke setiap add_library(... SHARED) bila belum
+          find . -maxdepth 8 -name "CMakeLists.txt" -print0 2>/dev/null | while IFS= read -r -d '' cm; do
+            python3 -c '
+          import sys,re
+          path=sys.argv[1]
+          t=open(path,encoding="utf-8",errors="ignore").read()
+          lines=t.splitlines(True)
+          out=[]; linked=False
+          for i,line in enumerate(lines):
+            out.append(line)
+            m=re.match(r"\s*add_library\s*\(\s*([A-Za-z0-9_]+)\s+SHARED\b", line)
+            if not m: continue
+            name=m.group(1)
+            rest="".join(lines[i+1:i+20])
+            if ("target_link_libraries("+name) in rest or ("target_link_libraries( "+name) in rest:
+              continue
+            if "target_link_libraries" in t and name in t and "log" in t:
+              continue
+            out.append("find_library(%s_log log)\n" % name)
+            out.append("find_library(%s_android android)\n" % name)
+            out.append("target_link_libraries(%s ${%s_log} ${%s_android})\n" % (name,name,name))
+            linked=True
+            print("linked log/android for", name, "in", path)
+          if linked:
+            open(path,"w",encoding="utf-8").write("".join(out))
+          ' "$cm"
+          done
+          echo "NDK_HOME=${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+          which cmake || true
+          cmake --version 2>/dev/null | head -1 || true
+
       - name: Build APK
         working-directory: ${{ env.PROJECT_DIR }}
         env:
@@ -672,14 +723,27 @@ jobs:
           fi
           echo "Strip APK ABI — keep only: $KEEP_ABIS"
           export KEEP_ABIS
+          cp -f "$GITHUB_WORKSPACE/apk_out/app.apk" "$GITHUB_WORKSPACE/apk_out/app.apk.bak"
           python3 - <<'PYSTRIP'
           import os, zipfile, tempfile, shutil, pathlib
           apk = pathlib.Path(os.environ["GITHUB_WORKSPACE"]) / "apk_out" / "app.apk"
-          keep = set(os.environ.get("KEEP_ABIS", "arm64-v8a").split())
+          bak = pathlib.Path(os.environ["GITHUB_WORKSPACE"]) / "apk_out" / "app.apk.bak"
+          keep = set(x for x in os.environ.get("KEEP_ABIS", "arm64-v8a").split() if x)
           print("KEEP", keep)
+          before_so = 0
+          before_abis = set()
+          with zipfile.ZipFile(apk, "r") as zin:
+              for n in zin.namelist():
+                  if n.startswith("lib/") and n.endswith(".so"):
+                      before_so += 1
+                      parts = n.split("/")
+                      if len(parts) >= 2:
+                          before_abis.add(parts[1])
+          print("Before strip: so=", before_so, "abis=", sorted(before_abis))
           tmp = pathlib.Path(tempfile.mkdtemp()) / "app.apk"
           removed = []
           kept = []
+          kept_so = 0
           with zipfile.ZipFile(apk, "r") as zin, zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as zout:
               for info in zin.infolist():
                   name = info.filename
@@ -687,18 +751,26 @@ jobs:
                       parts = name.split("/")
                       if len(parts) >= 2 and parts[1]:
                           abi = parts[1]
-                          if abi not in keep:
+                          if keep and abi not in keep:
                               removed.append(name)
                               continue
                           kept.append(abi)
-                  # skip old signature so we can re-sign cleanly
+                          if name.endswith(".so"):
+                              kept_so += 1
                   if name.startswith("META-INF/") and (name.endswith(".SF") or name.endswith(".RSA") or name.endswith(".DSA") or name.endswith(".EC") or name == "META-INF/MANIFEST.MF"):
                       removed.append(name)
                       continue
-                  zout.writestr(info, zin.read(info.filename))
-          shutil.move(str(tmp), str(apk))
-          print("ABIs kept:", sorted(set(kept)))
-          print("Removed entries:", len(removed))
+                  data = zin.read(info.filename)
+                  # simpan .so tanpa re-compress (lebih aman di Android)
+                  if name.endswith(".so"):
+                      info.compress_type = zipfile.ZIP_STORED
+                  zout.writestr(info, data)
+          if before_so > 0 and kept_so == 0:
+              print("WARN: strip menghapus SEMUA .so — restore APK original (anti FC)")
+              shutil.copy2(bak, apk)
+          else:
+              shutil.move(str(tmp), str(apk))
+              print("ABIs kept:", sorted(set(kept)), "so_kept=", kept_so, "removed=", len(removed))
           PYSTRIP
 
           # Re-sign + align (strip merusak signature)
@@ -724,12 +796,20 @@ jobs:
           python3 - <<'PYV'
           import zipfile, pathlib, os
           apk = pathlib.Path(os.environ["GITHUB_WORKSPACE"]) / "apk_out" / "app.apk"
-          abis=set()
+          abis=set(); so_list=[]
           with zipfile.ZipFile(apk) as z:
               for n in z.namelist():
-                  if n.startswith("lib/") and n.count("/")>=2:
-                      abis.add(n.split("/")[1])
+                  if n.startswith("lib/") and n.endswith(".so"):
+                      so_list.append(n)
+                      parts=n.split("/")
+                      if len(parts)>=2: abis.add(parts[1])
           print("lib/ ABIs:", sorted(abis) if abis else "(no native libs / pure Java)")
+          for s in so_list[:30]:
+              print("  so:", s)
+          if so_list:
+              print("OK: native .so hadir =", len(so_list))
+          else:
+              print("WARN: tidak ada .so — project JNI/C++ akan FC (UnsatisfiedLinkError) jika butuh native")
           PYV
 
           SIZE=$(stat -c%s "$GITHUB_WORKSPACE/apk_out/app.apk")
