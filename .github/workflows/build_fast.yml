@@ -560,11 +560,48 @@ jobs:
           echo "=== ndkVersion after patch ==="
           grep -RIn 'ndkVersion' --include='*.gradle' --include='*.kts' . 2>/dev/null | head -20 || true
 
+      # Pilih 1 versi Flutter awal (banyak kandidat di step Build APK jika gagal resolve)
+      - name: Detect Flutter version
+        if: ${{ env.PROJECT_TYPE == 'flutter' }}
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set +e
+          # Kandidat lengkap: baru → lama (project modern & legacy)
+          # Build APK akan retry otomatis ke versi lain jika pub get gagal karena SDK constraint
+          CANDIDATES="3.48.0 3.38.1 3.35.5 3.32.8 3.29.3 3.27.4 3.24.5 3.22.3 3.19.6 3.16.9 3.13.9 3.10.6 3.7.12"
+          PREFERRED=""
+          if [ -f pubspec.yaml ]; then
+            # flutter: ">=3.xx" di environment
+            PREFERRED=$(grep -E '^[[:space:]]*flutter:[[:space:]]' pubspec.yaml 2>/dev/null | head -1 | sed -E 's/.*[>=^~ ]+([0-9]+\.[0-9]+(\.[0-9]+)?).*/\1/' | head -1)
+            # environment sdk dart → map ke flutter kira-kira
+            DART_MIN=$(grep -E '^[[:space:]]*sdk:[[:space:]]' pubspec.yaml 2>/dev/null | head -1 | sed -E 's/.*[>=^ ]+([0-9]+\.[0-9]+).*/\1/' | head -1)
+            if [ -z "$PREFERRED" ] && [ -n "$DART_MIN" ]; then
+              case "$DART_MIN" in
+                3.6*|3.7*|3.8*|3.9*) PREFERRED="3.27.4" ;;
+                3.5*) PREFERRED="3.24.5" ;;
+                3.4*) PREFERRED="3.22.3" ;;
+                3.3*) PREFERRED="3.16.9" ;;
+                3.2*) PREFERRED="3.13.9" ;;
+                3.1*) PREFERRED="3.10.6" ;;
+                3.0*) PREFERRED="3.7.12" ;;
+                *) PREFERRED="" ;;
+              esac
+            fi
+            # Plugin yang sering butuh Flutter baru
+            if grep -qiE 'better_player|media_kit|flutter_webrtc|camera:' pubspec.yaml 2>/dev/null; then
+              PREFERRED="3.48.0"
+            fi
+          fi
+          if [ -z "$PREFERRED" ]; then PREFERRED="3.27.4"; fi
+          echo "PREFERRED_FLUTTER=$PREFERRED"
+          echo "FLUTTER_VERSION=$PREFERRED" >> "$GITHUB_ENV"
+          echo "FLUTTER_CANDIDATES=$CANDIDATES" >> "$GITHUB_ENV"
+
       - name: Setup Flutter
         if: ${{ env.PROJECT_TYPE == 'flutter' }}
         uses: subosito/flutter-action@main
         with:
-          flutter-version: "3.41.9"
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: "stable"
           cache: true
 
@@ -797,13 +834,125 @@ jobs:
               echo "ERROR: Project Flutter tapi flutter tidak di PATH"
               exit 1
             fi
-            echo "=== Flutter build (bisa include Kotlin/C++ di android/) ==="
-            flutter pub get 2>&1 | tee -a "${BUILD_LOG:-/tmp/build_compile.log}"
-            set +e
-            flutter build apk --$BUILD_TYPE --target-platform "$TARGET_PLAT" --no-tree-shake-icons --no-pub 2>&1 | tee -a "${BUILD_LOG:-/tmp/build_compile.log}"
-            RC=${PIPESTATUS[0]}
-            set -e
-            if [ "$RC" -ne 0 ]; then exit "$RC"; fi
+            echo "=== Flutter build (multi-version, bisa include Kotlin/C++ di android/) ==="
+            # Bersihkan path Windows (C:\Users\...) yang bikin plugin path invalid di Linux CI
+            find . -maxdepth 4 -type f \( -name '.flutter-plugins' -o -name '.flutter-plugins-dependencies' -o -name 'local.properties' \) -delete 2>/dev/null || true
+            find . -type f \( -name '*.gradle' -o -name '*.gradle.kts' -o -name '*.properties' \) -print0 2>/dev/null | while IFS= read -r -d '' f; do
+              if grep -qE 'C:\\Users|C:/Users' "$f" 2>/dev/null; then
+                echo "Sanitize Windows path: $f"
+                sed -i -E 's|C:\\Users\\[^"'\''\\]+\\|/tmp/removed_win_path/|gi; s|C:/Users/[^"'/]+/|/tmp/removed_win_path/|gi' "$f" || true
+              fi
+            done
+
+            # Helper: ganti versi Flutter di SDK yang sudah terpasang (subosito)
+            switch_flutter_version() {
+              local VER="$1"
+              local ROOT
+              ROOT="$(dirname "$(dirname "$(command -v flutter)")")"
+              echo ">>> Switch Flutter SDK → $VER (root=$ROOT)"
+              if [ ! -d "$ROOT/.git" ]; then
+                echo "WARN: Flutter root bukan git checkout — clone tag $VER"
+                rm -rf /tmp/flutter_sdk_switch
+                git clone --depth 1 --branch "$VER" https://github.com/flutter/flutter.git /tmp/flutter_sdk_switch 2>/tmp/flutter_clone.log \
+                  || git clone --depth 1 https://github.com/flutter/flutter.git /tmp/flutter_sdk_switch
+                if [ -d /tmp/flutter_sdk_switch ]; then
+                  (cd /tmp/flutter_sdk_switch && git fetch --tags --depth 1 origin tag "$VER" 2>/dev/null; git checkout "$VER" 2>/dev/null || true)
+                  export PATH="/tmp/flutter_sdk_switch/bin:$PATH"
+                fi
+              else
+                (
+                  cd "$ROOT"
+                  git fetch --tags --depth 1 origin tag "$VER" 2>/dev/null || git fetch --tags origin "$VER" 2>/dev/null || git fetch --tags origin
+                  git checkout "$VER" 2>/dev/null || git checkout tags/"$VER" 2>/dev/null || true
+                )
+              fi
+              flutter --version 2>&1 | head -n 3 || true
+            }
+
+            # Urutan coba: preferred dulu, lalu kandidat lain (baru→lama), max 5 biar tidak timeout
+            PREF="${FLUTTER_VERSION:-3.27.4}"
+            CANDIDATES="${FLUTTER_CANDIDATES:-3.48.0 3.38.1 3.35.5 3.32.8 3.29.3 3.27.4 3.24.5 3.22.3 3.19.6 3.16.9 3.13.9 3.10.6 3.7.12}"
+            TRY_LIST="$PREF"
+            for v in $CANDIDATES; do
+              case " $TRY_LIST " in
+                *" $v "*) ;;
+                *) TRY_LIST="$TRY_LIST $v" ;;
+              esac
+            done
+            # potong max 5 versi
+            TRY_LIST=$(echo $TRY_LIST | tr ' ' '\n' | head -n 5 | tr '\n' ' ')
+            echo "Flutter versions to try (max 5): $TRY_LIST"
+
+            BUILD_OK=0
+            LAST_RC=1
+            for VER in $TRY_LIST; do
+              echo "=============================================="
+              echo "TRY Flutter $VER"
+              echo "=============================================="
+              switch_flutter_version "$VER"
+              # reset plugin cache antar percobaan
+              find . -maxdepth 4 -type f \( -name '.flutter-plugins' -o -name '.flutter-plugins-dependencies' \) -delete 2>/dev/null || true
+              rm -rf .dart_tool/package_config.json 2>/dev/null || true
+
+              set -o pipefail
+              set +e
+              flutter pub get 2>&1 | tee -a "${BUILD_LOG:-/tmp/build_compile.log}"
+              RC_PUB=${PIPESTATUS[0]}
+              set -e
+
+              if [ "$RC_PUB" -ne 0 ]; then
+                echo "pub get gagal di Flutter $VER (rc=$RC_PUB)"
+                NEED=$(grep -oE 'Flutter SDK version >=? ?[0-9]+\.[0-9]+(\.[0-9]+)?' "${BUILD_LOG:-/tmp/build_compile.log}" 2>/dev/null | tail -1 | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | tail -1)
+                if [ -n "$NEED" ]; then
+                  echo "Log meminta Flutter >= $NEED — coba langsung"
+                  # Map ke kandidat terdekat >= NEED
+                  for cv in $CANDIDATES; do
+                    # simple: if cv starts with higher/equal, try it next by switching now once
+                    case "$cv" in
+                      $NEED*|3.48*|3.38*|3.35*) 
+                        if [ "$cv" != "$VER" ]; then
+                          switch_flutter_version "$cv"
+                          set -o pipefail
+                          set +e
+                          flutter pub get 2>&1 | tee -a "${BUILD_LOG:-/tmp/build_compile.log}"
+                          RC_PUB2=${PIPESTATUS[0]}
+                          set -e
+                          if [ "$RC_PUB2" -eq 0 ]; then
+                            VER="$cv"
+                            RC_PUB=0
+                            break
+                          fi
+                        fi
+                        ;;
+                    esac
+                  done
+                  if [ "$RC_PUB" -ne 0 ]; then
+                    LAST_RC=$RC_PUB
+                    continue
+                  fi
+                else
+                  LAST_RC=$RC_PUB
+                  continue
+                fi
+              fi
+
+              set +e
+              flutter build apk --$BUILD_TYPE --target-platform "$TARGET_PLAT" --no-tree-shake-icons 2>&1 | tee -a "${BUILD_LOG:-/tmp/build_compile.log}"
+              RC=${PIPESTATUS[0]}
+              set -e
+              if [ "$RC" -eq 0 ]; then
+                echo "OK: build sukses dengan Flutter $VER"
+                BUILD_OK=1
+                break
+              fi
+              echo "build apk gagal di Flutter $VER (rc=$RC)"
+              LAST_RC=$RC
+            done
+
+            if [ "$BUILD_OK" -ne 1 ]; then
+              echo "ERROR: Semua kandidat Flutter gagal (last rc=$LAST_RC)"
+              exit "$LAST_RC"
+            fi
 
           elif [ "$TYPE" = "react-native" ]; then
             if [ -d android ] && { [ -f android/gradlew ] || [ -f android/settings.gradle ] || [ -f android/settings.gradle.kts ]; }; then
@@ -833,9 +982,15 @@ jobs:
             # unknown — deteksi lokal, tetap tanpa paksa flutter
             if [ -f pubspec.yaml ] && grep -qiE 'flutter:|sdk:\s*flutter' pubspec.yaml 2>/dev/null; then
               command -v flutter >/dev/null 2>&1 || { echo "ERROR: Flutter project tapi flutter tidak ada"; exit 1; }
-              flutter pub get 2>&1 | tee -a "${BUILD_LOG:-/tmp/build_compile.log}"
+              find . -maxdepth 4 -type f \( -name '.flutter-plugins' -o -name '.flutter-plugins-dependencies' -o -name 'local.properties' \) -delete 2>/dev/null || true
+              set -o pipefail
               set +e
-              flutter build apk --$BUILD_TYPE --target-platform "$TARGET_PLAT" --no-tree-shake-icons --no-pub 2>&1 | tee -a "${BUILD_LOG:-/tmp/build_compile.log}"
+              flutter pub get 2>&1 | tee -a "${BUILD_LOG:-/tmp/build_compile.log}"
+              RC_PUB=${PIPESTATUS[0]}
+              set -e
+              if [ "$RC_PUB" -ne 0 ]; then exit "$RC_PUB"; fi
+              set +e
+              flutter build apk --$BUILD_TYPE --target-platform "$TARGET_PLAT" --no-tree-shake-icons 2>&1 | tee -a "${BUILD_LOG:-/tmp/build_compile.log}"
               RC=${PIPESTATUS[0]}
               set -e
               if [ "$RC" -ne 0 ]; then exit "$RC"; fi
