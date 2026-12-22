@@ -416,20 +416,16 @@ jobs:
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "SDK=$SDK"
           mkdir -p "$SDK/licenses"
-          # Accept licenses
-          {
-            echo -e "24333f8a63b6825ea9c5514f83c2829b004d1fee"
-            echo -e "
-24333f8a63b6825ea9c5514f83c2829b004d1fee"
-          } > "$SDK/licenses/android-sdk-license" 2>/dev/null || true
-          # Accept licenses non-interactive (hindari hang dari `yes |`)
-          mkdir -p "$SDK/licenses"
-          printf '%s\n'             "24333f8a63b6825ea9c5514f83c2829b004d1fee"             "84831b9409646a918e30573bab4c9616"             "d56f5187479451beabcadce566dde074"             "24333f8a63b6825ea9c5514f83c2829b004d1fee"             > "$SDK/licenses/android-sdk-license" 2>/dev/null || true
+          # Accept licenses (satu baris, indent YAML aman)
+          printf '%s\n' "24333f8a63b6825ea9c5514f83c2829b004d1fee" "84831b9409646a918e30573bab4c9616" "d56f5187479451beabcadce566dde074" > "$SDK/licenses/android-sdk-license" 2>/dev/null || true
           printf '%s\n' "d56f5187479451beabcadce566dde074" > "$SDK/licenses/android-sdk-preview-license" 2>/dev/null || true
-          printf '%s\n' "84831b9409646a918e30573bab4c9616" > "$SDK/licenses/android-sdk-preview-license" 2>/dev/null || true
           printf '%s\n' "33b6a2b64607f11b759f320ef9dff4ee" > "$SDK/licenses/google-gdk-license" 2>/dev/null || true
-          if command -v sdkmanager >/dev/null 2>&1 || [ -n "$(find "$SDK/cmdline-tools" -name sdkmanager 2>/dev/null | head -1)" ]; then
-            yes 2>/dev/null | "$(command -v sdkmanager || find "$SDK/cmdline-tools" -name sdkmanager | head -1)" --sdk_root="$SDK" --licenses >/tmp/sdk_licenses.log 2>&1 || true
+          SM_BIN="$(command -v sdkmanager 2>/dev/null || true)"
+          if [ -z "$SM_BIN" ]; then
+            SM_BIN="$(find "$SDK/cmdline-tools" -type f -name sdkmanager 2>/dev/null | head -n 1 || true)"
+          fi
+          if [ -n "$SM_BIN" ]; then
+            yes 2>/dev/null | "$SM_BIN" --sdk_root="$SDK" --licenses >/tmp/sdk_licenses.log 2>&1 || true
           fi
 
           SM=""
