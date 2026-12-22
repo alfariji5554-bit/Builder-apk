@@ -426,6 +426,8 @@ jobs:
           fi
           echo "NDK_PATH=$NDK_PATH"
           echo "NDK_VER=$VER"
+          echo "NDK_VER=$VER" >> "$GITHUB_ENV"
+          echo "NDK_PATH_ENV=$NDK_PATH" >> "$GITHUB_ENV"
           if [ -z "$VER" ] || [ -z "$NDK_PATH" ]; then
             echo "NDK tidak terdeteksi — hapus ndkVersion + ndk.dir"
             find . -maxdepth 6 \( -name 'build.gradle' -o -name 'build.gradle.kts' \) -print0 2>/dev/null | while IFS= read -r -d '' f; do
@@ -531,6 +533,35 @@ jobs:
           set -e
           TYPE="${{ env.PROJECT_TYPE }}"
           BUILD_TYPE="${BUILD_TYPE:-release}"
+          # === LOG CAPTURE: hanya error project (bukan noise setup) ===
+          BUILD_LOG="${GITHUB_WORKSPACE}/build_compile.log"
+          : > "$BUILD_LOG"
+          export BUILD_LOG
+          on_fail_dump() {
+            RC=$?
+            if [ "$RC" -eq 0 ]; then return 0; fi
+            {
+              echo "===== PARKZII_PROJECT_ERROR_BEGIN ====="
+              echo "PROJECT_TYPE=${TYPE:-unknown}"
+              echo "BUILD_TYPE=${BUILD_TYPE:-release}"
+              echo "ABI=${ABI_LABEL:-${BUILD_ABI:-unknown}}"
+              echo "NDK_VER=${NDK_VER:-unknown}"
+              echo "NDK_PATH=${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-unknown}}"
+              echo "PWD=$(pwd)"
+              echo "----- FILTERED PROJECT ERRORS -----"
+              if [ -f "$BUILD_LOG" ] && [ -s "$BUILD_LOG" ]; then
+                # Ambil HANYA baris error nyata dari compile — buang noise
+                grep -E 'error[[:space:]]*•|^\s*e: |\bError:|FAILURE:|BUILD FAILED|What went wrong|Execution failed|A problem occurred|Caused by:|Could not resolve|Could not GET|Too Many Requests|status code 429|Compilation failed|Gradle task .* failed|undefined_|Target of URI|Null check operator|ndkVersion|Unsupported class|Duplicate resources|Resource and asset merger|\.(dart|kt|java|cpp|c|h|hpp|gradle|kts):[0-9]+' "$BUILD_LOG" \
+                  | grep -viE 'sdkmanager|cmdline-tools|echo "|##\[|Post job|Downloading |Installing |Restoring |Caching |flutter-action|setup-java|actions/' \
+                  | grep -viE 'File download tidak ada|File terlalu kecil|Bukan file ZIP valid|project\.zip tidak ditemukan|unzip -t gagal|Folder extract kosong' \
+                  | tail -n 100
+              else
+                echo "(build_compile.log kosong — lihat step log di atas)"
+              fi
+              echo "===== PARKZII_PROJECT_ERROR_END ====="
+            } | tee -a "$BUILD_LOG" | tee "${GITHUB_WORKSPACE}/parkzii_error_report.txt" || true
+          }
+          trap 'RC=$?; on_fail_dump; exit $RC' EXIT
           case "$BUILD_TYPE" in
             debug|Debug) BUILD_TYPE=debug ;;
             *) BUILD_TYPE=release ;;
@@ -641,11 +672,25 @@ jobs:
             # batasi ABI juga lewat property (beberapa AGP respect ini)
             export ANDROID_ABI="$ABI_FILTERS"
             if [ "$BUILD_TYPE" = "debug" ]; then
-              $WRAPPER assembleDebug --no-daemon --build-cache --stacktrace -PreactNativeArchitectures="$ABI_FILTERS" || \
-              $WRAPPER assembleDebug --no-daemon --build-cache --stacktrace
+              set +e
+              $WRAPPER assembleDebug --no-daemon --build-cache --stacktrace -PreactNativeArchitectures="$ABI_FILTERS" 2>&1 | tee -a "${BUILD_LOG:-/tmp/build_compile.log}"
+              RC=${PIPESTATUS[0]}
+              if [ "$RC" -ne 0 ]; then
+                $WRAPPER assembleDebug --no-daemon --build-cache --stacktrace 2>&1 | tee -a "${BUILD_LOG:-/tmp/build_compile.log}"
+                RC=${PIPESTATUS[0]}
+              fi
+              set -e
+              if [ "$RC" -ne 0 ]; then return "$RC"; fi
             else
-              $WRAPPER assembleRelease --no-daemon --build-cache --stacktrace -PreactNativeArchitectures="$ABI_FILTERS" || \
-              $WRAPPER assembleRelease --no-daemon --build-cache --stacktrace
+              set +e
+              $WRAPPER assembleRelease --no-daemon --build-cache --stacktrace -PreactNativeArchitectures="$ABI_FILTERS" 2>&1 | tee -a "${BUILD_LOG:-/tmp/build_compile.log}"
+              RC=${PIPESTATUS[0]}
+              if [ "$RC" -ne 0 ]; then
+                $WRAPPER assembleRelease --no-daemon --build-cache --stacktrace 2>&1 | tee -a "${BUILD_LOG:-/tmp/build_compile.log}"
+                RC=${PIPESTATUS[0]}
+              fi
+              set -e
+              if [ "$RC" -ne 0 ]; then return "$RC"; fi
             fi
             cd "$HERE"
           }
@@ -657,8 +702,12 @@ jobs:
               exit 1
             fi
             echo "=== Flutter build (bisa include Kotlin/C++ di android/) ==="
-            flutter pub get
-            flutter build apk --$BUILD_TYPE --target-platform "$TARGET_PLAT" --no-tree-shake-icons --no-pub
+            flutter pub get 2>&1 | tee -a "${BUILD_LOG:-/tmp/build_compile.log}"
+            set +e
+            flutter build apk --$BUILD_TYPE --target-platform "$TARGET_PLAT" --no-tree-shake-icons --no-pub 2>&1 | tee -a "${BUILD_LOG:-/tmp/build_compile.log}"
+            RC=${PIPESTATUS[0]}
+            set -e
+            if [ "$RC" -ne 0 ]; then exit "$RC"; fi
 
           elif [ "$TYPE" = "react-native" ]; then
             if [ -d android ] && { [ -f android/gradlew ] || [ -f android/settings.gradle ] || [ -f android/settings.gradle.kts ]; }; then
@@ -688,8 +737,12 @@ jobs:
             # unknown — deteksi lokal, tetap tanpa paksa flutter
             if [ -f pubspec.yaml ] && grep -qiE 'flutter:|sdk:\s*flutter' pubspec.yaml 2>/dev/null; then
               command -v flutter >/dev/null 2>&1 || { echo "ERROR: Flutter project tapi flutter tidak ada"; exit 1; }
-              flutter pub get
-              flutter build apk --$BUILD_TYPE --target-platform "$TARGET_PLAT" --no-tree-shake-icons --no-pub
+              flutter pub get 2>&1 | tee -a "${BUILD_LOG:-/tmp/build_compile.log}"
+              set +e
+              flutter build apk --$BUILD_TYPE --target-platform "$TARGET_PLAT" --no-tree-shake-icons --no-pub 2>&1 | tee -a "${BUILD_LOG:-/tmp/build_compile.log}"
+              RC=${PIPESTATUS[0]}
+              set -e
+              if [ "$RC" -ne 0 ]; then exit "$RC"; fi
             elif [ -f gradlew ] || [ -f android/gradlew ] || [ -f settings.gradle ] || [ -f settings.gradle.kts ] || [ -f android/settings.gradle ] || [ -f android/settings.gradle.kts ]; then
               if [ -d android ] && { [ -f android/gradlew ] || [ -f android/settings.gradle ] || [ -f android/settings.gradle.kts ]; }; then
                 build_gradle android
@@ -816,6 +869,58 @@ jobs:
           echo "APK_SIZE=$SIZE" >> "$GITHUB_ENV"
           ls -lh "$GITHUB_WORKSPACE/apk_out/app.apk"
           file "$GITHUB_WORKSPACE/apk_out/app.apk"
+
+      # === ERROR LOG BERSIH (hanya error project, + meta NDK/type untuk AI fix) ===
+      - name: Write clean project error log
+        if: failure()
+        run: |
+          set +e
+          REPORT="${GITHUB_WORKSPACE}/parkzii_error_report.txt"
+          LOG="${GITHUB_WORKSPACE}/build_compile.log"
+          {
+            echo "FLUTTER BUILD ERROR REPORT"
+            echo "────────────────────────────────────────────────"
+            echo "Project Type : ${PROJECT_TYPE:-unknown}"
+            echo "Build Type   : ${{ github.event.inputs.build_type }}"
+            echo "ABI          : ${BUILD_ABI:-${{ github.event.inputs.abi }}}"
+            echo "NDK Version  : ${NDK_VER:-unknown}"
+            echo "NDK Path     : ${NDK_PATH_ENV:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-unknown}}}"
+            echo "Tag          : ${{ github.event.inputs.tag }}"
+            echo "Run ID       : ${{ github.run_id }}"
+            echo "Generated At : $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "────────────────────────────────────────────────"
+            echo ""
+            echo "ERROR LOG (hanya error project — noise setup dibuang):"
+            echo "────────────────────────────────────────────────"
+            if [ -f "$LOG" ] && [ -s "$LOG" ]; then
+              # Prioritas: error dart/kt/java/cpp + FAILURE block
+              grep -E 'error[[:space:]]*•|^\s*e: |\bError:|FAILURE:|BUILD FAILED|What went wrong|Execution failed|A problem occurred|Caused by:|Could not resolve|Could not GET|Too Many Requests|status code 429|Compilation failed|Gradle task .* failed|undefined_|Target of URI|Null check operator|ndkVersion|Unsupported class|Duplicate resources|Resource and asset merger|\.(dart|kt|java|cpp|c|h|hpp|gradle|kts):[0-9]+|PARKZII_PROJECT_ERROR' "$LOG" \
+                | grep -viE 'sdkmanager|cmdline-tools|^echo |##\[|Post job|Downloading |Installing |Restoring |Caching |flutter-action|setup-java|actions/|File download tidak ada|File terlalu kecil|Bukan file ZIP valid|project\.zip tidak ditemukan|unzip -t gagal|Folder extract kosong' \
+                | awk 'NF && !seen[$0]++' \
+                | tail -n 120
+            else
+              echo "build_compile.log tidak tersedia."
+              echo "Build gagal sebelum/saat compile — cek step yang gagal di Actions."
+            fi
+            echo "────────────────────────────────────────────────"
+          } > "$REPORT"
+          # Cetak ke job log agar bot scrape dapatkan error bersih + marker
+          echo "===== PARKZII_PROJECT_ERROR_BEGIN ====="
+          cat "$REPORT"
+          echo "===== PARKZII_PROJECT_ERROR_END ====="
+          ls -la "$REPORT" "$LOG" 2>/dev/null || true
+
+      - name: Upload clean error log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: parkzii-error-${{ github.event.inputs.tag }}
+          path: |
+            parkzii_error_report.txt
+            build_compile.log
+          retention-days: 3
+          if-no-files-found: ignore
+          compression-level: 0
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
