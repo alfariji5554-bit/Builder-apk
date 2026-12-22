@@ -1,3 +1,4 @@
+
 name: Build APK (Fast Multi)
 
 on:
@@ -568,7 +569,7 @@ jobs:
           set +e
           # Kandidat lengkap: baru → lama (project modern & legacy)
           # Build APK akan retry otomatis ke versi lain jika pub get gagal karena SDK constraint
-          CANDIDATES="3.48.0 3.38.1 3.35.5 3.32.8 3.29.3 3.27.4 3.24.5 3.22.3 3.19.6 3.16.9 3.13.9 3.10.6 3.7.12"
+          CANDIDATES="3.41.9 3.38.1 3.35.5 3.32.8 3.29.3 3.27.4 3.24.5 3.22.3 3.19.6 3.16.9 3.13.9 3.10.6 3.7.12"
           PREFERRED=""
           if [ -f pubspec.yaml ]; then
             # flutter: ">=3.xx" di environment
@@ -589,19 +590,21 @@ jobs:
             fi
             # Plugin yang sering butuh Flutter baru
             if grep -qiE 'better_player|media_kit|flutter_webrtc|camera:' pubspec.yaml 2>/dev/null; then
-              PREFERRED="3.48.0"
+              # plugin baru: mulai dari yang terpasang (latest stable), lalu kandidat lain
+              PREFERRED=""
             fi
           fi
-          if [ -z "$PREFERRED" ]; then PREFERRED="3.27.4"; fi
+          if [ -z "$PREFERRED" ]; then PREFERRED="installed"; fi
           echo "PREFERRED_FLUTTER=$PREFERRED"
           echo "FLUTTER_VERSION=$PREFERRED" >> "$GITHUB_ENV"
           echo "FLUTTER_CANDIDATES=$CANDIDATES" >> "$GITHUB_ENV"
 
+      # Selalu latest stable dulu (jangan pin versi yang belum ada di channel → error "Unable to determine Flutter version")
+      # Ganti versi spesifik dilakukan di step Build APK (multi-candidate).
       - name: Setup Flutter
         if: ${{ env.PROJECT_TYPE == 'flutter' }}
         uses: subosito/flutter-action@main
         with:
-          flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: "stable"
           cache: true
 
@@ -871,7 +874,7 @@ jobs:
 
             # Urutan coba: preferred dulu, lalu kandidat lain (baru→lama), max 5 biar tidak timeout
             PREF="${FLUTTER_VERSION:-3.27.4}"
-            CANDIDATES="${FLUTTER_CANDIDATES:-3.48.0 3.38.1 3.35.5 3.32.8 3.29.3 3.27.4 3.24.5 3.22.3 3.19.6 3.16.9 3.13.9 3.10.6 3.7.12}"
+            CANDIDATES="${FLUTTER_CANDIDATES:-3.41.9 3.38.1 3.35.5 3.32.8 3.29.3 3.27.4 3.24.5 3.22.3 3.19.6 3.16.9 3.13.9 3.10.6 3.7.12}"
             TRY_LIST="$PREF"
             for v in $CANDIDATES; do
               case " $TRY_LIST " in
@@ -889,7 +892,12 @@ jobs:
               echo "=============================================="
               echo "TRY Flutter $VER"
               echo "=============================================="
-              switch_flutter_version "$VER"
+              if [ "$VER" = "installed" ]; then
+                echo ">>> Pakai Flutter yang sudah terpasang (latest stable)"
+                flutter --version 2>&1 | head -n 3 || true
+              else
+                switch_flutter_version "$VER"
+              fi
               # reset plugin cache antar percobaan
               find . -maxdepth 4 -type f \( -name '.flutter-plugins' -o -name '.flutter-plugins-dependencies' \) -delete 2>/dev/null || true
               rm -rf .dart_tool/package_config.json 2>/dev/null || true
@@ -909,7 +917,7 @@ jobs:
                   for cv in $CANDIDATES; do
                     # simple: if cv starts with higher/equal, try it next by switching now once
                     case "$cv" in
-                      $NEED*|3.48*|3.38*|3.35*) 
+                      $NEED*|3.41*|3.38*|3.35*) 
                         if [ "$cv" != "$VER" ]; then
                           switch_flutter_version "$cv"
                           set -o pipefail
