@@ -395,6 +395,92 @@ jobs:
         uses: android-actions/setup-android@v3
         continue-on-error: true
 
+      # Install platform + build-tools lengkap agar project valid tidak gagal karena env CI
+      - name: Install Android SDK packages
+        run: |
+          set +e
+          # Resolve SDK root
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [ -z "$SDK" ]; then
+            for d in "$HOME/android-sdk" "$HOME/Android/Sdk" /usr/local/lib/android/sdk; do
+              if [ -d "$d" ]; then SDK="$d"; break; fi
+            done
+          fi
+          if [ -z "$SDK" ] || [ ! -d "$SDK" ]; then
+            echo "WARN: Android SDK root tidak ketemu — coba setup-android fallback path"
+            SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          fi
+          export ANDROID_SDK_ROOT="$SDK"
+          export ANDROID_HOME="$SDK"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "SDK=$SDK"
+          mkdir -p "$SDK/licenses"
+          # Accept licenses
+          {
+            echo -e "24333f8a63b6825ea9c5514f83c2829b004d1fee"
+            echo -e "
+24333f8a63b6825ea9c5514f83c2829b004d1fee"
+          } > "$SDK/licenses/android-sdk-license" 2>/dev/null || true
+          # Accept licenses non-interactive (hindari hang dari `yes |`)
+          mkdir -p "$SDK/licenses"
+          printf '%s\n'             "24333f8a63b6825ea9c5514f83c2829b004d1fee"             "84831b9409646a918e30573bab4c9616"             "d56f5187479451beabcadce566dde074"             "24333f8a63b6825ea9c5514f83c2829b004d1fee"             > "$SDK/licenses/android-sdk-license" 2>/dev/null || true
+          printf '%s\n' "d56f5187479451beabcadce566dde074" > "$SDK/licenses/android-sdk-preview-license" 2>/dev/null || true
+          printf '%s\n' "84831b9409646a918e30573bab4c9616" > "$SDK/licenses/android-sdk-preview-license" 2>/dev/null || true
+          printf '%s\n' "33b6a2b64607f11b759f320ef9dff4ee" > "$SDK/licenses/google-gdk-license" 2>/dev/null || true
+          if command -v sdkmanager >/dev/null 2>&1 || [ -n "$(find "$SDK/cmdline-tools" -name sdkmanager 2>/dev/null | head -1)" ]; then
+            yes 2>/dev/null | "$(command -v sdkmanager || find "$SDK/cmdline-tools" -name sdkmanager | head -1)" --sdk_root="$SDK" --licenses >/tmp/sdk_licenses.log 2>&1 || true
+          fi
+
+          SM=""
+          if command -v sdkmanager >/dev/null 2>&1; then
+            SM="sdkmanager"
+          else
+            # Cari sdkmanager di cmdline-tools
+            CAND=$(find "$SDK/cmdline-tools" -type f -name sdkmanager 2>/dev/null | head -n 1)
+            if [ -n "$CAND" ]; then SM="$CAND"; fi
+          fi
+          if [ -z "$SM" ]; then
+            echo "WARN: sdkmanager tidak ada di PATH — skip install packages"
+            ls -la "$SDK" 2>/dev/null | head -20 || true
+            exit 0
+          fi
+          echo "sdkmanager=$SM"
+
+          # Paket yang sering dibutuhkan project Flutter/Kotlin/C++ (multi API level)
+          PACKAGES=(
+            "platform-tools"
+            "platforms;android-35"
+            "platforms;android-34"
+            "platforms;android-33"
+            "platforms;android-31"
+            "build-tools;35.0.0"
+            "build-tools;34.0.0"
+            "build-tools;33.0.2"
+            "cmake;3.22.1"
+            "ndk;27.0.12077973"
+            "ndk;26.1.10909125"
+          )
+
+          for pkg in "${PACKAGES[@]}"; do
+            echo ">>> install $pkg"
+            # Jangan biarkan 1 paket gagal menghentikan semuanya
+            "$SM" --sdk_root="$SDK" "$pkg" >/tmp/sdk_pkg.log 2>&1
+            RC=$?
+            if [ $RC -ne 0 ]; then
+              echo "WARN: gagal install $pkg (rc=$RC) — lanjut paket lain"
+              tail -n 5 /tmp/sdk_pkg.log || true
+            else
+              echo "OK: $pkg"
+            fi
+          done
+
+          echo "=== SDK packages terpasang ==="
+          "$SM" --sdk_root="$SDK" --list_installed 2>/dev/null | head -40 || ls "$SDK/platforms" 2>/dev/null; ls "$SDK/build-tools" 2>/dev/null
+          # Pastikan local env
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+
       - name: Setup NDK (C/C++ hybrid)
         if: ${{ env.NEED_NDK == '1' }}
         uses: nttld/setup-ndk@v1
@@ -407,10 +493,22 @@ jobs:
       - name: Export NDK path
         if: ${{ env.NEED_NDK == '1' }}
         run: |
+          set +e
           if [ -n "${{ steps.setup-ndk.outputs.ndk-path }}" ]; then
             echo "ANDROID_NDK_HOME=${{ steps.setup-ndk.outputs.ndk-path }}" >> "$GITHUB_ENV"
             echo "ANDROID_NDK_ROOT=${{ steps.setup-ndk.outputs.ndk-path }}" >> "$GITHUB_ENV"
             echo "NDK: ${{ steps.setup-ndk.outputs.ndk-path }}"
+          else
+            # Fallback: NDK dari sdkmanager install di atas
+            SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+            NDK_CAND=$(ls -d "$SDK"/ndk/* 2>/dev/null | sort -V | tail -n 1)
+            if [ -n "$NDK_CAND" ] && [ -d "$NDK_CAND" ]; then
+              echo "ANDROID_NDK_HOME=$NDK_CAND" >> "$GITHUB_ENV"
+              echo "ANDROID_NDK_ROOT=$NDK_CAND" >> "$GITHUB_ENV"
+              echo "NDK (sdkmanager fallback): $NDK_CAND"
+            else
+              echo "WARN: NDK path kosong — project native mungkin gagal link"
+            fi
           fi
 
 
@@ -551,10 +649,12 @@ jobs:
               echo "----- FILTERED PROJECT ERRORS -----"
               if [ -f "$BUILD_LOG" ] && [ -s "$BUILD_LOG" ]; then
                 # Ambil HANYA baris error nyata dari compile — buang noise
-                grep -E 'error[[:space:]]*•|^\s*e: |\bError:|FAILURE:|BUILD FAILED|What went wrong|Execution failed|A problem occurred|Caused by:|Could not resolve|Could not GET|Too Many Requests|status code 429|Compilation failed|Gradle task .* failed|undefined_|Target of URI|Null check operator|ndkVersion|Unsupported class|Duplicate resources|Resource and asset merger|\.(dart|kt|java|cpp|c|h|hpp|gradle|kts):[0-9]+' "$BUILD_LOG" \
+                grep -E 'error[[:space:]]*•|^[[:space:]]*e: |FAILURE:|BUILD FAILED|What went wrong|Execution failed|A problem occurred|Caused by:|Could not resolve|Could not GET|Too Many Requests|status code 429|Compilation failed|Gradle task .* failed|undefined_|Target of URI|Null check operator|ndkVersion|Unsupported class|Duplicate resources|Resource and asset merger|\.(dart|kt|java|cpp|c|h|hpp|gradle|kts):[0-9]+' "$BUILD_LOG" \
                   | grep -viE 'sdkmanager|cmdline-tools|echo "|##\[|Post job|Downloading |Installing |Restoring |Caching |flutter-action|setup-java|actions/' \
                   | grep -viE 'File download tidak ada|File terlalu kecil|Bukan file ZIP valid|project\.zip tidak ditemukan|unzip -t gagal|Folder extract kosong' \
+                  | grep -viE 'grep -E|BUILD_LOG|Mirror repos|init\.gradle|tee -a|on_fail_dump|The process .+sdkmanager.+failed' \
                   | tail -n 100
+
               else
                 echo "(build_compile.log kosong — lihat step log di atas)"
               fi
@@ -757,6 +857,24 @@ jobs:
             fi
           fi
 
+          # Pastikan APK benar-benar ada (jika tidak → gagal di Build APK, bukan Locate APK)
+          APK_CHECK=$(find "${GITHUB_WORKSPACE}" -type f -name "*.apk" ! -name "*-unaligned.apk" 2>/dev/null | head -n 1)
+          if [ -z "$APK_CHECK" ]; then
+            APK_CHECK=$(find "${GITHUB_WORKSPACE}" -type f -name "*.apk" 2>/dev/null | head -n 1)
+          fi
+          if [ -z "$APK_CHECK" ]; then
+            echo "===== PARKZII_PROJECT_ERROR_BEGIN ====="
+            echo "ERROR: Proses build selesai tanpa menghasilkan file APK."
+            echo "PROJECT_TYPE=$TYPE BUILD_TYPE=$BUILD_TYPE ABI=${ABI_LABEL:-}"
+            echo "Cek log compile di atas (FAILURE / What went wrong)."
+            if [ -f "${BUILD_LOG:-}" ]; then
+              grep -E 'FAILURE:|What went wrong|Execution failed|\* What|Caused by:|^e: |error •|BUILD FAILED' "$BUILD_LOG" | tail -n 40 || true
+            fi
+            echo "===== PARKZII_PROJECT_ERROR_END ====="
+            exit 1
+          fi
+          echo "OK: APK ditemukan → $APK_CHECK"
+
       - name: Locate APK
         run: |
           set -e
@@ -893,9 +1011,11 @@ jobs:
             echo "ERROR LOG (hanya error project — noise setup dibuang):"
             echo "────────────────────────────────────────────────"
             if [ -f "$LOG" ] && [ -s "$LOG" ]; then
-              # Prioritas: error dart/kt/java/cpp + FAILURE block
-              grep -E 'error[[:space:]]*•|^\s*e: |\bError:|FAILURE:|BUILD FAILED|What went wrong|Execution failed|A problem occurred|Caused by:|Could not resolve|Could not GET|Too Many Requests|status code 429|Compilation failed|Gradle task .* failed|undefined_|Target of URI|Null check operator|ndkVersion|Unsupported class|Duplicate resources|Resource and asset merger|\.(dart|kt|java|cpp|c|h|hpp|gradle|kts):[0-9]+|PARKZII_PROJECT_ERROR' "$LOG" \
+              # Prioritas: error dart/kt/java/cpp + FAILURE block — buang noise CI/script
+              grep -E 'error[[:space:]]*•|^[[:space:]]*e: |FAILURE:|BUILD FAILED|What went wrong|Execution failed|A problem occurred|Caused by:|Could not resolve|Could not GET|Too Many Requests|status code 429|Compilation failed|Gradle task .* failed|undefined_|Target of URI|Null check operator|ndkVersion|Unsupported class|Duplicate resources|Resource and asset merger|\.(dart|kt|java|cpp|c|h|hpp|gradle|kts):[0-9]+' "$LOG" \
                 | grep -viE 'sdkmanager|cmdline-tools|^echo |##\[|Post job|Downloading |Installing |Restoring |Caching |flutter-action|setup-java|actions/|File download tidak ada|File terlalu kecil|Bukan file ZIP valid|project\.zip tidak ditemukan|unzip -t gagal|Folder extract kosong' \
+                | grep -viE 'grep -E|BUILD_LOG|Mirror repos|init\.gradle|\$\{BUILD_LOG|parkzii_error|PARKZII_PROJECT_ERROR_BEGIN|PARKZII_PROJECT_ERROR_END|on_fail_dump|tee -a' \
+                | grep -viE 'The process .+sdkmanager.+failed' \
                 | awk 'NF && !seen[$0]++' \
                 | tail -n 120
             else
