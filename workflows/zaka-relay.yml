@@ -1,0 +1,42 @@
+name: Zaka Relay
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "URL file yang mau di-download"
+        required: true
+        type: string
+      filename:
+        description: "Nama file hasil"
+        required: false
+        default: "file.bin"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download file
+        env:
+          URL: ${{ inputs.url }}
+          FILENAME: ${{ inputs.filename }}
+        run: |
+          mkdir -p relay_out
+          NAME="${{ inputs.filename }}"
+          if [ -z "$NAME" ]; then NAME="file.bin"; fi
+          curl -L --fail --retry 3 -o "relay_out/$NAME" "$URL"
+          ls -lh "relay_out/$NAME"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zaka-relay
+          path: relay_out/
+          retention-days: 3
