@@ -1,0 +1,46 @@
+name: tg-bigfile-bridge
+
+on:
+  workflow_dispatch:
+    inputs:
+      file_id:
+        description: "Telegram file_id"
+        required: true
+      file_name:
+        description: "Nama file"
+        required: false
+        default: "file.bin"
+      chat_id:
+        description: "Chat id tujuan"
+        required: false
+        default: "0"
+
+permissions:
+  contents: write
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install deps
+        run: pip install telethon requests
+
+      - name: Fetch from Telegram & upload
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION_STRING: ${{ secrets.TG_SESSION_STRING }}
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          FILE_ID: ${{ inputs.file_id }}
+          FILE_NAME: ${{ inputs.file_name }}
+          CHAT_ID: ${{ inputs.chat_id }}
+          REPO: ${{ github.repository }}
+        run: python .github/scripts/fetch_bigfile.py
